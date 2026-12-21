@@ -37,16 +37,218 @@ fn save_custom_entries(entries: &[AppEntry]) {
     }
 }
 
-/// Finds MyDockFinder's `launchpad` folder (from running process first, then common install paths).
-pub fn mydockfinder_launchpad_dir() -> Option<PathBuf> {
+/// Finds MyDockFinder's root directory (from running process first, then common install paths).
+pub fn mydockfinder_root_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = finder_install_dir() {
-        candidates.push(dir.join("launchpad"));
+        candidates.push(dir);
     }
-    candidates.push(PathBuf::from(r"D:\MyDockFinder\launchpad"));
-    candidates.push(PathBuf::from(r"C:\Program Files\MyDockFinder\launchpad"));
-    candidates.push(PathBuf::from(r"C:\Program Files (x86)\MyDockFinder\launchpad"));
+    candidates.push(PathBuf::from(r"D:\MyDockFinder"));
+    candidates.push(PathBuf::from(r"C:\Program Files\MyDockFinder"));
+    candidates.push(PathBuf::from(r"C:\Program Files (x86)\MyDockFinder"));
     candidates.into_iter().find(|p| p.is_dir())
+}
+
+/// Finds MyDockFinder's `launchpad` folder (from running process first, then common install paths).
+pub fn mydockfinder_launchpad_dir() -> Option<PathBuf> {
+    mydockfinder_root_dir()
+        .map(|p| p.join("launchpad"))
+        .filter(|p| p.is_dir())
+}
+
+fn unescape_xml_text(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Parses MyDockFinder `padconfig.xml` into an ordered list of app names matching `<page1>..<pageN>`
+/// and `<ico1>..<icoM>` in numeric order.
+pub fn parse_padconfig_xml(xml: &str) -> Vec<String> {
+    let mut pages: Vec<(usize, Vec<(usize, String)>)> = Vec::new();
+    let mut rest = xml;
+    while let Some(p_start) = rest.find("<page") {
+        let after_tag = &rest[p_start + 5..];
+        let Some(gt) = after_tag.find('>') else { break };
+        let page_num_str = after_tag[..gt].trim();
+        let page_num = page_num_str.parse::<usize>().unwrap_or(usize::MAX);
+        let close_tag = format!("</page{}>", page_num_str);
+        let content_start = &after_tag[gt + 1..];
+        let Some(p_end) = content_start.find(&close_tag) else {
+            rest = content_start;
+            continue;
+        };
+        let page_body = &content_start[..p_end];
+        let mut icons: Vec<(usize, String)> = Vec::new();
+        let mut inner = page_body;
+        while let Some(i_start) = inner.find("<ico") {
+            let after_ico = &inner[i_start + 4..];
+            let Some(igt) = after_ico.find('>') else { break };
+            let ico_num_str = after_ico[..igt].trim();
+            let ico_num = ico_num_str.parse::<usize>().unwrap_or(usize::MAX);
+            let ico_close = format!("</ico{}>", ico_num_str);
+            let val_start = &after_ico[igt + 1..];
+            let Some(i_end) = val_start.find(&ico_close) else {
+                inner = val_start;
+                continue;
+            };
+            let name = unescape_xml_text(val_start[..i_end].trim());
+            if !name.is_empty() {
+                icons.push((ico_num, name));
+            }
+            inner = &val_start[i_end + ico_close.len()..];
+        }
+        icons.sort_by_key(|(idx, _)| *idx);
+        pages.push((page_num, icons));
+        rest = &content_start[p_end + close_tag.len()..];
+    }
+    pages.sort_by_key(|(p, _)| *p);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, icons) in pages {
+        for (_, name) in icons {
+            if seen.insert(name.to_lowercase()) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Reads the live MyDockFinder `padconfig.xml` launchpad icon order if present.
+pub fn read_mydockfinder_pad_order() -> Vec<String> {
+    let Some(root) = mydockfinder_root_dir() else {
+        return Vec::new();
+    };
+    let xml_path = root.join("padconfig.xml");
+    let Ok(bytes) = fs::read(xml_path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    parse_padconfig_xml(&text)
+}
+
+/// Removes a user-added entry from MoonIsle's custom launchpad folder or `custom_apps.json`.
+pub fn remove_custom_entry(path: &str) -> bool {
+    let mut removed = false;
+    let p = Path::new(path);
+    if let Some(custom_dir) = custom_launchpad_dir() {
+        if p.starts_with(&custom_dir) && p.exists() && fs::remove_file(p).is_ok() {
+            removed = true;
+        }
+    }
+    let mut list = load_custom_entries();
+    let before = list.len();
+    list.retain(|e| !e.path.eq_ignore_ascii_case(path));
+    if list.len() != before {
+        save_custom_entries(&list);
+        removed = true;
+    }
+    removed
+}
+
+/// Opens a native Windows multi-select file picker for adding `.lnk`/`.exe`/`.url` shortcuts.
+pub fn pick_app_files_dialog() -> Vec<String> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OpenFileNameW {
+        lStructSize: u32,
+        hwndOwner: isize,
+        hInstance: isize,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: isize,
+        lpTemplateName: *const u16,
+        pvReserved: *mut core::ffi::c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let filter: Vec<u16> = "应用程序与快捷方式 (*.lnk;*.exe;*.url)\0*.lnk;*.exe;*.url\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "选择要添加到启动台的应用或快捷方式\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 32_768];
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_NODEREFERENCELINKS: u32 = 0x0010_0000;
+
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwndOwner: 0,
+        hInstance: 0,
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_ALLOWMULTISELECT | OFN_FILEMUSTEXIST | OFN_EXPLORER | OFN_NODEREFERENCELINKS,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: 0,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return Vec::new();
+    }
+
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel_end) = buf[start..].iter().position(|&c| c == 0) else { break };
+        if rel_end == 0 {
+            break;
+        }
+        parts.push(String::from_utf16_lossy(&buf[start..start + rel_end]));
+        start += rel_end + 1;
+    }
+
+    match parts.len() {
+        0 => Vec::new(),
+        1 => parts,
+        _ => {
+            let dir = Path::new(&parts[0]);
+            parts[1..]
+                .iter()
+                .map(|name| dir.join(name).to_string_lossy().into_owned())
+                .collect()
+        }
+    }
 }
 
 /// Adds user-dragged shortcuts/executables to MoonIsle's launchpad (MyDockFinder-style drag-in).
@@ -118,6 +320,29 @@ pub fn scan_apps() -> Vec<AppEntry> {
 
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_padconfig_xml;
+
+    #[test]
+    fn parses_padconfig_xml_in_numeric_page_and_icon_order() {
+        let sample = r#"<?xml version="1.0"?>
+<pad>
+  <page2>
+    <ico2>SecondB</ico2>
+    <ico1>SecondA</ico1>
+  </page2>
+  <page1>
+    <ico10>Tenth</ico10>
+    <ico2>Two &amp; Half</ico2>
+    <ico1>First</ico1>
+  </page1>
+</pad>"#;
+        let out = parse_padconfig_xml(sample);
+        assert_eq!(out, vec!["First", "Two & Half", "Tenth", "SecondA", "SecondB"]);
+    }
 }
 
 fn scan_level(dir: &Path, depth: usize, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) {

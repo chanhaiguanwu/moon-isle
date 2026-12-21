@@ -78,6 +78,7 @@ pub enum WorkerEvent {
         sharp: Arc<IconBitmap>,
         blur: Arc<IconBitmap>,
         luma: f32,
+        accent: [u8; 3],
     },
     VolumeOsd {
         volume: u8,
@@ -130,6 +131,36 @@ impl BackgroundRuntime {
                             Ok((vol, muted)) => {
                                 let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
                                 notify_v();
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        let shared_brightness = Arc::new(AtomicI32::new(brightness::query_system_brightness()));
+
+        // Thread 0b: Real-time Display Brightness Monitor (built-in LCD IOCTL ~55ms / DDC fallback)
+        {
+            let (btx, brx) = unbounded::<u8>();
+            brightness::spawn_brightness_monitor_thread(
+                btx,
+                shared_brightness.clone(),
+                stop.clone(),
+            );
+            let ev_tx_b = event_tx.clone();
+            let stop_b = stop.clone();
+            let notify_b = notify_ui;
+            std::thread::Builder::new()
+                .name("moonisle-bright-ev".into())
+                .spawn(move || {
+                    while !stop_b.load(Ordering::Relaxed) {
+                        match brx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(level) => {
+                                let _ = ev_tx_b.send(WorkerEvent::BrightnessOsd { brightness: level });
+                                notify_b();
                             }
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -222,12 +253,13 @@ impl BackgroundRuntime {
                         std::thread::Builder::new()
                             .name("moonisle-cover".into())
                             .spawn(move || {
-                                if let Some((sharp, blur, luma)) = media::fetch_cover_pair(&url) {
+                                if let Some((sharp, blur, luma, accent)) = media::fetch_cover_pair(&url) {
                                     let _ = tx.send(WorkerEvent::CoverReady {
                                         url,
                                         sharp: Arc::new(sharp),
                                         blur: Arc::new(blur),
                                         luma,
+                                        accent,
                                     });
                                     notify_m();
                                 }
@@ -280,11 +312,11 @@ impl BackgroundRuntime {
             let notify_p = notify_ui;
             let dismissed_p = dismissed_notifs.clone();
             let cfg_p = cfg_shared.clone();
+            let shared_b_p = shared_brightness.clone();
             std::thread::Builder::new()
                 .name("moonisle-stats".into())
                 .spawn(move || {
                     let mut sampler = StatsSampler::default();
-                    let mut cached_brightness = brightness::query_ddc_brightness();
                     let mut cached_notifs = Vec::new();
                     let mut cached_ai = collect_local_ai_quota(&cfg_p.lock().ai_quota);
                     let mut last_slow = Instant::now() - Duration::from_secs(10);
@@ -292,7 +324,8 @@ impl BackgroundRuntime {
                     while !stop_p.load(Ordering::Relaxed) {
                         let cfg = cfg_p.lock().clone();
                         let audio = audio::query_audio_state();
-                        let stats = sampler.sample(cached_brightness);
+                        let cur_brightness = shared_b_p.load(Ordering::Relaxed);
+                        let stats = sampler.sample(cur_brightness);
                         let privacy = check_privacy_in_use();
                         let fs_active = is_fullscreen_active();
 
@@ -307,13 +340,6 @@ impl BackgroundRuntime {
                                     .collect();
                             }
                             cached_ai = collect_local_ai_quota(&cfg.ai_quota);
-                            let new_b = brightness::query_ddc_brightness();
-                            if new_b >= 0 && cached_brightness >= 0 && new_b != cached_brightness {
-                                let _ = ev_tx_p.send(WorkerEvent::BrightnessOsd {
-                                    brightness: new_b as u8,
-                                });
-                            }
-                            cached_brightness = new_b;
                         }
 
                         let snap = AppSnapshot {

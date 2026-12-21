@@ -13,7 +13,9 @@ use moonisle_gfx::device::GpuDevice;
 use moonisle_gfx::surface::{WM_APP_TRAY, WM_APP_WAKE};
 use moonisle_gfx::theme::Theme;
 use moonisle_win32::drag_drop::start_file_drag_out;
-use moonisle_win32::osd_suppress::suppress_win10_native_osd;
+use moonisle_win32::osd_suppress::{
+    restart_mydockfinder, set_mydockfinder_osd_disabled, suppress_win10_native_osd,
+};
 use moonisle_win32::traybridge::OwnTrayIcon;
 use moonisle_win32::keyhook::{configure_hook_flags, spawn_keyboard_hook_thread, HotkeyEvent};
 use moonisle_win32::lan_share::{self, LanCommand, LanEvent};
@@ -25,6 +27,7 @@ use moonisle_win32::windows::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use views::island::DynamicIslandView;
+use views::settings::SettingsView;
 use views::widget_gallery::WidgetGalleryView;
 use views::widgets::WidgetsView;
 use windows::core::PCWSTR;
@@ -49,6 +52,8 @@ const CMD_PLACE_BELOW: u32 = 1003;
 const CMD_TOGGLE_WIDGETS: u32 = 1004;
 const CMD_OPEN_GALLERY: u32 = 1005;
 const CMD_RESET_OFFSET: u32 = 1006;
+const CMD_OPEN_SETTINGS: u32 = 1007;
+const CMD_TOGGLE_LAUNCHPAD: u32 = 1008;
 const CMD_QUIT: u32 = 1099;
 
 fn moonisle_data_dir() -> PathBuf {
@@ -96,6 +101,8 @@ fn show_tray_menu(
             if expanded { "收起月屿" } else { "展开月屿" },
             false,
         );
+        append(CMD_TOGGLE_LAUNCHPAD, "打开启动台", false);
+        append(CMD_OPEN_SETTINGS, "月屿偏好设置...", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append(CMD_PLACE_TOP, "位置：顶部贴边", placement != "below");
         append(CMD_PLACE_BELOW, "位置：菜单栏下方", placement == "below");
@@ -149,15 +156,27 @@ fn main() -> Result<()> {
     let screen_w = mon_rect.width().max(1280);
     let screen_h = mon_rect.height().max(720);
 
-    let mut island = DynamicIslandView::new(screen_w)?;
+    let mut island = DynamicIslandView::new(screen_w, screen_h)?;
     let mut widgets = WidgetsView::new(screen_w, &cfg_store.data)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
+    let mut settings_view = SettingsView::new(screen_w, screen_h)?;
 
     // Host system tray icon directly on the island HWND (no MenuBar needed!)
     let _own_tray = OwnTrayIcon::add(island.win.hwnd(), WM_APP_TRAY, "月屿 · MoonIsle");
 
     if cfg_store.data.osd.replace_native {
         suppress_win10_native_osd(true);
+    }
+    if cfg_store.data.osd.suppress_mydockfinder_osd {
+        if let Some(prev) = set_mydockfinder_osd_disabled(
+            true,
+            cfg_store.data.osd.mydockfinder_prev_mediatype.as_deref(),
+        ) {
+            if cfg_store.data.osd.mydockfinder_prev_mediatype.as_deref() != Some(prev.as_str()) {
+                cfg_store.data.osd.mydockfinder_prev_mediatype = Some(prev);
+                let _ = cfg_store.save();
+            }
+        }
     }
 
     let bg = BackgroundRuntime::start(
@@ -176,7 +195,7 @@ fn main() -> Result<()> {
     spawn_keyboard_hook_thread(hotkey_tx);
     let mut last_frame = Instant::now();
     let mut last_clock_sec = chrono::Local::now().timestamp();
-    let mut last_cover_luma: (String, f32) = (String::new(), 0.35);
+    let mut last_cover_meta: (String, f32, [u8; 3]) = (String::new(), 0.35, [0, 0, 0]);
     let mut keep_awake = false;
     let mut prev_mouse_down = false;
     let mut fullscreen_streak: u8 = 0;
@@ -248,8 +267,9 @@ fn main() -> Result<()> {
                     }
                 }
                 WorkerEvent::MediaUpdate(mut m) => {
-                    if !m.cover_url.is_empty() && m.cover_url == last_cover_luma.0 {
-                        m.cover_luma = last_cover_luma.1;
+                    if !m.cover_url.is_empty() && m.cover_url == last_cover_meta.0 {
+                        m.cover_luma = last_cover_meta.1;
+                        m.cover_accent = last_cover_meta.2;
                     }
                     island.sync_media_clock(&m);
                     snap.media = m;
@@ -261,6 +281,7 @@ fn main() -> Result<()> {
                     sharp,
                     blur,
                     luma,
+                    accent,
                 } => {
                     gpu.get_or_upload_bgra(
                         &format!("cover:sharp:{url}"),
@@ -274,9 +295,10 @@ fn main() -> Result<()> {
                         blur.height,
                         &blur.pixels,
                     );
-                    last_cover_luma = (url.clone(), luma);
+                    last_cover_meta = (url.clone(), luma, accent);
                     if snap.media.cover_url == url {
                         snap.media.cover_luma = luma;
+                        snap.media.cover_accent = accent;
                     }
                     island.dirty = true;
                 }
@@ -289,6 +311,7 @@ fn main() -> Result<()> {
                     island.dirty = true;
                 }
                 WorkerEvent::BrightnessOsd { brightness } => {
+                    snap.stats.brightness = brightness as i32;
                     if cfg_store.data.osd.enabled {
                         island.trigger_osd("亮度", brightness, false);
                     }
@@ -347,9 +370,12 @@ fn main() -> Result<()> {
         island.update_global_cursor(gx_phys as f32 / scale, gy_phys as f32 / scale);
 
         let mouse_down = is_any_mouse_button_down();
-        if mouse_down && !prev_mouse_down && (island.expanded || island.launchpad_open) {
+        if mouse_down
+            && !prev_mouse_down
+            && (island.expanded || (island.launchpad_open && !island.launchpad_customizing))
+        {
             if !island.contains_screen_point(gx_phys, gy_phys) {
-                island.launchpad_open = false;
+                island.close_launchpad();
                 island.expanded = false;
                 island.notif_selected = None;
                 island.win.restore_no_activate();
@@ -371,6 +397,12 @@ fn main() -> Result<()> {
                         CMD_TOGGLE_ISLAND => {
                             island.expanded = !island.expanded;
                             island.dirty = true;
+                        }
+                        CMD_TOGGLE_LAUNCHPAD => {
+                            island.toggle_launchpad();
+                        }
+                        CMD_OPEN_SETTINGS => {
+                            settings_view.open_panel();
                         }
                         CMD_PLACE_TOP => {
                             cfg_store.data.island.placement = "top".into();
@@ -409,6 +441,7 @@ fn main() -> Result<()> {
         }
         widgets.handle_events(&mut cfg_store.data, &mut actions);
         widget_gallery.handle_events(&mut actions);
+        settings_view.handle_events(&mut actions);
 
         // Execute actions
         for act in actions.drain(..) {
@@ -627,6 +660,80 @@ fn main() -> Result<()> {
                     snap.desktop_icons_visible = next;
                     island.dirty = true;
                 }
+                AppAction::OpenSettings => {
+                    island.close_launchpad();
+                    island.expanded = false;
+                    island.dirty = true;
+                    settings_view.open_panel();
+                }
+                AppAction::ToggleOsdEnabled => {
+                    cfg_store.data.osd.enabled = !cfg_store.data.osd.enabled;
+                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    settings_view.dirty = true;
+                }
+                AppAction::ToggleSuppressNativeOsd => {
+                    cfg_store.data.osd.replace_native = !cfg_store.data.osd.replace_native;
+                    suppress_win10_native_osd(cfg_store.data.osd.replace_native);
+                    bg.send(WorkerCommand::SuppressOsd(cfg_store.data.osd.replace_native));
+                    let _ = cfg_store.save();
+                    settings_view.set_hint(if cfg_store.data.osd.replace_native {
+                        "已开启：屏蔽 Windows 原生音量/亮度弹窗"
+                    } else {
+                        "已恢复 Windows 原生音量/亮度弹窗"
+                    });
+                }
+                AppAction::ToggleSuppressMdfOsd => {
+                    cfg_store.data.osd.suppress_mydockfinder_osd =
+                        !cfg_store.data.osd.suppress_mydockfinder_osd;
+                    let disable = cfg_store.data.osd.suppress_mydockfinder_osd;
+                    if let Some(prev) = set_mydockfinder_osd_disabled(
+                        disable,
+                        cfg_store.data.osd.mydockfinder_prev_mediatype.as_deref(),
+                    ) {
+                        cfg_store.data.osd.mydockfinder_prev_mediatype = Some(prev);
+                    }
+                    let _ = cfg_store.save();
+                    settings_view.set_hint(if disable {
+                        "已写入 MyDockFinder mediatype=0，点「重启 MyDockFinder」即可立即生效"
+                    } else {
+                        "已恢复 MyDockFinder 音量/亮度提示配置，重启后生效"
+                    });
+                }
+                AppAction::RestartMyDockFinder => {
+                    let ok = restart_mydockfinder();
+                    settings_view.set_hint(if ok {
+                        "已重启 MyDockFinder，新配置已生效"
+                    } else {
+                        "未找到 MyDockFinder 可执行程序"
+                    });
+                }
+                AppAction::ToggleIslandShadow => {
+                    cfg_store.data.island.show_shadow = !cfg_store.data.island.show_shadow;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::SetIslandPlacement(place) => {
+                    cfg_store.data.island.placement = place;
+                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::SetThemeMode(mode) => {
+                    cfg_store.data.theme = mode;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    widgets.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::ToggleWidgetsEnabled => {
+                    cfg_store.data.widgets.enabled = !cfg_store.data.widgets.enabled;
+                    let _ = cfg_store.save();
+                    widgets.dirty = true;
+                    settings_view.dirty = true;
+                }
                 AppAction::PowerAction(act) => power_action(act),
                 AppAction::ToggleLaunchpad => island.toggle_launchpad(),
                 AppAction::LaunchpadTogglePin(path) => {
@@ -648,6 +755,75 @@ fn main() -> Result<()> {
                     if moonisle_win32::app_index::add_dropped_shortcuts(&paths) > 0 {
                         island.reload_launchpad_apps();
                     }
+                }
+                AppAction::LaunchpadPickAddFiles => {
+                    let picked = moonisle_win32::app_index::pick_app_files_dialog();
+                    if !picked.is_empty() && moonisle_win32::app_index::add_dropped_shortcuts(&picked) > 0 {
+                        island.reload_launchpad_apps();
+                        settings_view.set_hint(format!("已添加 {} 个应用到启动台", picked.len()));
+                    }
+                }
+                AppAction::LaunchpadSetGrid { cols, rows } => {
+                    cfg_store.data.launchpad.columns = cols.clamp(4, 9);
+                    cfg_store.data.launchpad.rows = rows.clamp(3, 6);
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::LaunchpadSetIconSize(sz) => {
+                    cfg_store.data.launchpad.icon_size = sz.clamp(38.0, 64.0);
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::LaunchpadToggleHideNames => {
+                    cfg_store.data.launchpad.hide_app_names = !cfg_store.data.launchpad.hide_app_names;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::LaunchpadReorder { from_path, to_path } => {
+                    let mut order = island.current_launchpad_ordered_paths(&cfg_store.data);
+                    if let (Some(fi), Some(ti)) = (
+                        order.iter().position(|p| p.eq_ignore_ascii_case(&from_path)),
+                        order.iter().position(|p| p.eq_ignore_ascii_case(&to_path)),
+                    ) {
+                        if fi != ti {
+                            let item = order.remove(fi);
+                            order.insert(ti, item);
+                            cfg_store.data.launchpad.custom_order = order;
+                            let _ = cfg_store.save();
+                            island.dirty = true;
+                            settings_view.dirty = true;
+                        }
+                    }
+                }
+                AppAction::LaunchpadHideOrRemove(path) => {
+                    let hidden = &mut cfg_store.data.launchpad.hidden;
+                    if let Some(pos) = hidden.iter().position(|h| h.eq_ignore_ascii_case(&path)) {
+                        hidden.remove(pos);
+                    } else if moonisle_win32::app_index::remove_custom_entry(&path) {
+                        cfg_store.data.launchpad.custom_order.retain(|p| !p.eq_ignore_ascii_case(&path));
+                        island.reload_launchpad_apps();
+                    } else {
+                        hidden.push(path);
+                    }
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::LaunchpadRestoreHidden => {
+                    cfg_store.data.launchpad.hidden.clear();
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.set_hint("已恢复全部隐藏的启动台应用");
+                }
+                AppAction::LaunchpadSyncDockOrder => {
+                    cfg_store.data.launchpad.custom_order.clear();
+                    cfg_store.data.launchpad.sync_mydockfinder = true;
+                    let _ = cfg_store.save();
+                    island.reload_launchpad_apps();
+                    settings_view.set_hint("已同步 MyDockFinder 启动台排序");
                 }
                 AppAction::SaveConfig => {
                     let _ = cfg_store.save();
@@ -690,6 +866,10 @@ fn main() -> Result<()> {
         }
         if widget_gallery.dirty {
             widget_gallery.render(&gpu, &snap, &theme);
+            rendered_any = true;
+        }
+        if settings_view.dirty {
+            settings_view.render(&gpu, &cfg_store.data, &theme);
             rendered_any = true;
         }
         if rendered_any {

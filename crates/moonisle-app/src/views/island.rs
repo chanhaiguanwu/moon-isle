@@ -9,7 +9,7 @@ use moonisle_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec
 use moonisle_gfx::theme::{Color, Theme};
 use moonisle_gfx::widgets_ui::draw_pill_button;
 use moonisle_win32::finder_watch::{finder_bar_snapshot, take_finder_bar_changed};
-use moonisle_core::launchpad::{filter_apps, order_apps, AppEntry, eval_calc};
+use moonisle_core::launchpad::{eval_calc, filter_apps, order_apps_with_preferences, AppEntry};
 use moonisle_win32::app_index;
 use moonisle_win32::icons::IconCache;
 use moonisle_win32::lan_share::LanDevice;
@@ -49,14 +49,29 @@ pub struct IslandOsdBanner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BannerKind { Volume, Brightness, Charging, LowBattery, TimerDone }
 
+#[derive(Clone)]
+enum LaunchpadUiHit {
+    ToggleCustomize,
+    PagePrev,
+    PageNext,
+    PageSelect(usize),
+    Action(AppAction),
+    RemoveApp(String),
+}
+
 /// True 180Hz Spring-Morphing Dynamic Island (Split / Below / Notch) with:
 /// Media Player, Pomodoro Focus Timer, Notifications + Mic/Cam Privacy, File Shelf (drag-in & OLE drag-out),
-/// 3x3 Quick Actions Grid, and transient Volume/Brightness OSD takeover!
+/// 3x3 Quick Actions Grid, Launchpad with MyDockFinder sync + customization, and Apple-grade OSD takeover!
 pub struct DynamicIslandView {
     pub win: ComposedWindow,
     screen_w: i32,
+    screen_h: i32,
     w_spring: Spring,
     h_spring: Spring,
+    hover_expand_spring: Spring,
+    osd_pct_spring: Spring,
+    osd_stretch_spring: Spring,
+    osd_pulse_spring: Spring,
     pub expanded: bool,
     pub active_tab: String,
     pub osd_banner: Option<IslandOsdBanner>,
@@ -88,9 +103,11 @@ pub struct DynamicIslandView {
     manual_override: Option<ActivityKind>,
     activity_signature: Vec<ActivityKind>,
     pub launchpad_open: bool,
+    pub launchpad_customizing: bool,
     launchpad_query: String,
     launchpad_selected: usize,
     launchpad_apps: Vec<AppEntry>,
+    launchpad_dock_order: Vec<String>,
     launchpad_files: Vec<AppEntry>,
     launchpad_prev_expanded: bool,
     launchpad_prev_tab: String,
@@ -98,7 +115,12 @@ pub struct DynamicIslandView {
     launchpad_last_scan: Option<Instant>,
     launchpad_page: usize,
     launchpad_total_pages: usize,
+    launchpad_page_spring: Spring,
     launchpad_hits: Vec<(RectF, String)>,
+    launchpad_ui_hits: Vec<(RectF, LaunchpadUiHit)>,
+    launchpad_search_rect: RectF,
+    launchpad_search_clear_rect: RectF,
+    launchpad_drag: Option<(String, String, (f32, f32), (f32, f32), bool)>,
     launchpad_icon_cache: IconCache,
     satellite_rect: RectF,
     pub lan_peers: Vec<LanDevice>,
@@ -117,10 +139,19 @@ pub struct DynamicIslandView {
 impl DynamicIslandView {
     const WIN_W: i32 = 880;
     const WIN_H_COMPACT: i32 = 64;
-    const WIN_H_EXPANDED: i32 = 256;
-    const WIN_H_EXPANDED_TALL: i32 = 348;
+    const WIN_H_EXPANDED: i32 = 240;
+    const WIN_H_EXPANDED_TALL: i32 = 330;
 
-    pub fn new(screen_w: i32) -> anyhow::Result<Self> {
+    fn launchpad_panel_dims(&self) -> (f32, f32) {
+        let scale = self.win.dpi_scale.max(0.5);
+        let lw = self.screen_w as f32 / scale;
+        let lh = self.screen_h as f32 / scale;
+        let w = (lw * 0.72).clamp(700.0, 960.0);
+        let h = (lh * 0.72).clamp(450.0, 610.0);
+        (w, h)
+    }
+
+    pub fn new(screen_w: i32, screen_h: i32) -> anyhow::Result<Self> {
         let mut win = ComposedWindow::new(
             "MacDesk Dynamic Island",
             WindowSpec {
@@ -139,8 +170,13 @@ impl DynamicIslandView {
         Ok(Self {
             win,
             screen_w,
-            w_spring: Spring::new(77.0, 180.0, 16.0),
-            h_spring: Spring::new(30.0, 180.0, 16.0),
+            screen_h,
+            w_spring: Spring::new(77.0, 235.0, 20.0),
+            h_spring: Spring::new(30.0, 235.0, 20.0),
+            hover_expand_spring: Spring::new(0.0, 240.0, 22.0),
+            osd_pct_spring: Spring::new(50.0, 290.0, 28.0),
+            osd_stretch_spring: Spring::new(0.0, 320.0, 18.0),
+            osd_pulse_spring: Spring::new(0.0, 280.0, 17.0),
             expanded: false,
             active_tab: "media".into(),
             osd_banner: None,
@@ -167,14 +203,16 @@ impl DynamicIslandView {
             media_render_pos: 0.0,
             pill_rect: RectF::new(191.5, 2.0, 77.0, 30.0),
             bubble_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
-            bubble_spring: Spring::new(0.0, 180.0, 16.0),
+            bubble_spring: Spring::new(0.0, 210.0, 18.0),
             secondary_activity: None,
             manual_override: None,
             activity_signature: Vec::new(),
             launchpad_open: false,
+            launchpad_customizing: false,
             launchpad_query: String::new(),
             launchpad_selected: 0,
             launchpad_apps: Vec::new(),
+            launchpad_dock_order: Vec::new(),
             launchpad_files: Vec::new(),
             launchpad_prev_expanded: false,
             launchpad_prev_tab: "media".into(),
@@ -182,7 +220,12 @@ impl DynamicIslandView {
             launchpad_last_scan: None,
             launchpad_page: 0,
             launchpad_total_pages: 1,
+            launchpad_page_spring: Spring::new(0.0, 220.0, 24.0),
             launchpad_hits: Vec::new(),
+            launchpad_ui_hits: Vec::new(),
+            launchpad_search_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+            launchpad_search_clear_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+            launchpad_drag: None,
             launchpad_icon_cache: IconCache::new(256),
             satellite_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
             lan_peers: Vec::new(),
@@ -212,12 +255,28 @@ impl DynamicIslandView {
     }
 
     pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
+        let kind = if label == "亮度" {
+            BannerKind::Brightness
+        } else {
+            BannerKind::Volume
+        };
+        let same_kind = self.osd_banner.as_ref().is_some_and(|b| b.kind == kind);
+        if !same_kind {
+            self.osd_pct_spring.snap(pct as f32);
+            self.osd_stretch_spring.velocity = 42.0;
+        } else {
+            // Subtle Apple rubber-band impulse on every adjustment, stronger at 0% / 100% bounds
+            let bound_boost = if pct == 0 || pct == 100 { 48.0 } else { 22.0 };
+            self.osd_stretch_spring.velocity = self.osd_stretch_spring.velocity.clamp(-10.0, 15.0) + bound_boost;
+        }
+        self.osd_pct_spring.set_target(pct as f32);
+        self.osd_pulse_spring.velocity = 11.0;
         self.osd_banner = Some(IslandOsdBanner {
             label: label.to_string(),
             pct,
             muted,
-            kind: if label == "亮度" { BannerKind::Brightness } else { BannerKind::Volume },
-            expires_at: Instant::now() + std::time::Duration::from_millis(1750),
+            kind,
+            expires_at: Instant::now() + std::time::Duration::from_millis(1850),
         });
         self.dirty = true;
     }
@@ -227,6 +286,8 @@ impl DynamicIslandView {
             return;
         }
         self.launchpad_open = false;
+        self.launchpad_customizing = false;
+        self.launchpad_drag = None;
         self.expanded = self.launchpad_prev_expanded;
         self.active_tab = self.launchpad_prev_tab.clone();
         self.win.restore_no_activate();
@@ -235,8 +296,8 @@ impl DynamicIslandView {
 
     pub fn reload_launchpad_apps(&mut self) {
         self.launchpad_apps = app_index::scan_apps();
+        self.launchpad_dock_order = app_index::read_mydockfinder_pad_order();
         self.launchpad_last_scan = Some(Instant::now());
-        self.launchpad_page = 0;
         self.launchpad_selected = 0;
         self.dirty = true;
     }
@@ -248,23 +309,45 @@ impl DynamicIslandView {
         }
         self.launchpad_prev_expanded = self.expanded;
         self.launchpad_prev_tab = self.active_tab.clone();
-        // Reuse recent launchpad scan for 60s to avoid blocking the UI thread on every toggle.
         let need_scan = self
             .launchpad_last_scan
-            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
         if need_scan {
             self.launchpad_apps = app_index::scan_apps();
+            self.launchpad_dock_order = app_index::read_mydockfinder_pad_order();
             self.launchpad_files = app_index::recent_files();
             self.launchpad_last_scan = Some(Instant::now());
         }
         self.launchpad_query.clear();
         self.launchpad_selected = 0;
         self.launchpad_page = 0;
+        self.launchpad_page_spring.snap(0.0);
+        self.launchpad_customizing = false;
+        self.launchpad_drag = None;
         self.launchpad_opened_at = Instant::now();
         self.launchpad_open = true;
         self.expanded = false;
         self.win.activate_for_input();
         self.dirty = true;
+    }
+
+    pub fn current_launchpad_ordered_paths(&self, cfg: &MacDeskConfig) -> Vec<String> {
+        let dock_order: &[String] = if cfg.launchpad.sync_mydockfinder {
+            &self.launchpad_dock_order
+        } else {
+            &[]
+        };
+        order_apps_with_preferences(
+            &self.launchpad_apps,
+            &cfg.launchpad.pinned,
+            &cfg.launchpad.custom_order,
+            dock_order,
+            &cfg.launchpad.hidden,
+            self.launchpad_customizing,
+        )
+        .into_iter()
+        .map(|a| a.path.clone())
+        .collect()
     }
 
     pub fn update_global_cursor(&mut self, gx: f32, gy: f32) {
@@ -284,7 +367,7 @@ impl DynamicIslandView {
         let scale = self.win.dpi_scale.max(0.5);
         let lx = gx_phys as f32 / scale - self.win.x as f32 / scale;
         let ly = gy_phys as f32 / scale - self.win.y as f32 / scale;
-        (self.launchpad_open && lx >= 0.0 && lx <= Self::WIN_W as f32 && ly <= 320.0)
+        (self.launchpad_open && self.pill_rect.inset(-6.0, -6.0).contains(lx, ly))
             || (self.osd_banner.is_none() && self.satellite_rect.inset(-4.0, -4.0).contains(lx, ly))
             || self.pill_rect.inset(-4.0, -4.0).contains(lx, ly)
             || self.bubble_rect.inset(-4.0, -4.0).contains(lx, ly)
@@ -299,11 +382,41 @@ impl DynamicIslandView {
                 }
                 WindowEvent::PointerMove { x, y } => {
                     self.hover_pos = Some((x, y));
+                    if let Some((_, _, start, ref mut cur, ref mut moved)) = self.launchpad_drag {
+                        *cur = (x, y);
+                        if (x - start.0).hypot(y - start.1) > 8.0 {
+                            *moved = true;
+                        }
+                    }
                     self.dirty = true;
                 }
                 WindowEvent::PointerLeave => {
                     self.hover_pos = None;
                     self.dirty = true;
+                }
+                WindowEvent::PointerUp {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                } => {
+                    if self.launchpad_open {
+                        if let Some((from_path, _name, _start, _cur, moved)) = self.launchpad_drag.take() {
+                            if moved {
+                                if let Some((_, to_path)) = self.launchpad_hits.iter().find(|(r, _)| r.contains(x, y)) {
+                                    if !to_path.eq_ignore_ascii_case(&from_path) {
+                                        actions.push(AppAction::LaunchpadReorder {
+                                            from_path,
+                                            to_path: to_path.clone(),
+                                        });
+                                    }
+                                }
+                            } else if !self.launchpad_customizing {
+                                actions.push(AppAction::LaunchpadLaunch(from_path));
+                                self.close_launchpad();
+                            }
+                            self.dirty = true;
+                        }
+                    }
                 }
                 WindowEvent::PointerDown {
                     x,
@@ -311,11 +424,74 @@ impl DynamicIslandView {
                     button: MouseButton::Left,
                 } => {
                     if self.launchpad_open {
-                        if let Some((_, path)) = self.launchpad_hits.iter().find(|(r, _)| r.contains(x, y)) {
-                            actions.push(AppAction::LaunchpadLaunch(path.clone()));
-                            self.close_launchpad();
+                        // Clear button inside search capsule
+                        if !self.launchpad_query.is_empty() && self.launchpad_search_clear_rect.contains(x, y) {
+                            self.launchpad_query.clear();
+                            self.launchpad_selected = 0;
+                            self.launchpad_page = 0;
+                            self.win.focus_for_input();
+                            self.dirty = true;
+                            continue;
+                        }
+                        // Search capsule click ensures immediate keyboard / IME focus
+                        if self.launchpad_search_rect.contains(x, y) {
+                            self.win.focus_for_input();
+                            self.dirty = true;
+                            continue;
+                        }
+                        // First check customization/page UI controls
+                        if let Some((_, ui_hit)) = self.launchpad_ui_hits.iter().find(|(r, _)| r.contains(x, y)).cloned() {
+                            match ui_hit {
+                                LaunchpadUiHit::ToggleCustomize => {
+                                    self.launchpad_customizing = !self.launchpad_customizing;
+                                    self.launchpad_drag = None;
+                                    self.dirty = true;
+                                }
+                                LaunchpadUiHit::PagePrev => {
+                                    if self.launchpad_page > 0 {
+                                        self.launchpad_page -= 1;
+                                        self.launchpad_selected = 0;
+                                        self.dirty = true;
+                                    }
+                                }
+                                LaunchpadUiHit::PageNext => {
+                                    if self.launchpad_page + 1 < self.launchpad_total_pages {
+                                        self.launchpad_page += 1;
+                                        self.launchpad_selected = 0;
+                                        self.dirty = true;
+                                    }
+                                }
+                                LaunchpadUiHit::PageSelect(p) => {
+                                    self.launchpad_page = p.min(self.launchpad_total_pages.saturating_sub(1));
+                                    self.launchpad_selected = 0;
+                                    self.dirty = true;
+                                }
+                                LaunchpadUiHit::RemoveApp(path) => {
+                                    actions.push(AppAction::LaunchpadHideOrRemove(path));
+                                    self.dirty = true;
+                                }
+                                LaunchpadUiHit::Action(act) => {
+                                    actions.push(act);
+                                    self.dirty = true;
+                                }
+                            }
+                            continue;
+                        }
+                        if let Some((_, path)) = self.launchpad_hits.iter().find(|(r, _)| r.contains(x, y)).cloned() {
+                            let label = self
+                                .launchpad_apps
+                                .iter()
+                                .find(|a| a.path.eq_ignore_ascii_case(&path))
+                                .map(|a| a.name.clone())
+                                .unwrap_or_default();
+                            // Arm drag-reorder (click without dragging launches app outside customize mode)
+                            self.win.focus_for_input();
+                            self.launchpad_drag = Some((path, label, (x, y), (x, y), false));
+                            self.dirty = true;
                         } else if !self.pill_rect.contains(x, y) {
                             self.close_launchpad();
+                        } else {
+                            self.win.focus_for_input();
                         }
                         continue;
                     }
@@ -396,24 +572,64 @@ impl DynamicIslandView {
                 }
                 WindowEvent::KeyDown { vk } if self.launchpad_open => {
                     match vk {
-                        0x1B => self.close_launchpad(),
+                        0x1B => {
+                            if !self.launchpad_query.is_empty() {
+                                self.launchpad_query.clear();
+                                self.launchpad_selected = 0;
+                                self.launchpad_page = 0;
+                            } else if self.launchpad_customizing {
+                                self.launchpad_customizing = false;
+                                self.launchpad_drag = None;
+                            } else {
+                                self.close_launchpad();
+                            }
+                        }
                         0x08 => { self.launchpad_query.pop(); self.launchpad_selected = 0; self.launchpad_page = 0; }
-                        0x25 => self.launchpad_selected = self.launchpad_selected.saturating_sub(1),
-                        0x27 => self.launchpad_selected = (self.launchpad_selected + 1).min(self.launchpad_hits.len().saturating_sub(1)),
-                        0x26 => self.launchpad_selected = self.launchpad_selected.saturating_sub(8),
-                        0x28 => self.launchpad_selected = (self.launchpad_selected + 8).min(self.launchpad_hits.len().saturating_sub(1)),
+                        0x2E => { self.launchpad_query.clear(); self.launchpad_selected = 0; self.launchpad_page = 0; }
+                        0x21 => {
+                            // PageUp
+                            if self.launchpad_page > 0 {
+                                self.launchpad_page -= 1;
+                                self.launchpad_selected = 0;
+                            }
+                        }
+                        0x22 => {
+                            // PageDown
+                            if self.launchpad_page + 1 < self.launchpad_total_pages {
+                                self.launchpad_page += 1;
+                                self.launchpad_selected = 0;
+                            }
+                        }
+                        0x25 => {
+                            if self.launchpad_selected == 0 && self.launchpad_page > 0 {
+                                self.launchpad_page -= 1;
+                            } else {
+                                self.launchpad_selected = self.launchpad_selected.saturating_sub(1);
+                            }
+                        }
+                        0x27 => {
+                            if self.launchpad_selected + 1 >= self.launchpad_hits.len()
+                                && self.launchpad_page + 1 < self.launchpad_total_pages
+                            {
+                                self.launchpad_page += 1;
+                                self.launchpad_selected = 0;
+                            } else {
+                                self.launchpad_selected = (self.launchpad_selected + 1).min(self.launchpad_hits.len().saturating_sub(1));
+                            }
+                        }
+                        0x26 => self.launchpad_selected = self.launchpad_selected.saturating_sub(7),
+                        0x28 => self.launchpad_selected = (self.launchpad_selected + 7).min(self.launchpad_hits.len().saturating_sub(1)),
                         0x0D => {
                             if let Some((_, path)) = self.launchpad_hits.get(self.launchpad_selected) {
                                 actions.push(AppAction::LaunchpadLaunch(path.clone()));
                                 self.close_launchpad();
                             }
-                            // Calculator results remain visible in the search row; no clipboard API is wired here.
                         }
                         _ => {}
                     }
                     self.dirty = true;
                 }
-                WindowEvent::Deactivated if self.launchpad_open => {
+                WindowEvent::Deactivated if self.launchpad_open && !self.launchpad_customizing => {
                     self.close_launchpad();
                 }
                 WindowEvent::Wheel { delta, .. } => {
@@ -552,7 +768,45 @@ impl DynamicIslandView {
         }
 
         let st = self.runtime_state(cfg, snap);
-        if self.launchpad_open && self.launchpad_opened_at.elapsed() < std::time::Duration::from_millis(430) {
+        if self.launchpad_open
+            && (self.launchpad_opened_at.elapsed() < std::time::Duration::from_millis(450)
+                || self.launchpad_customizing
+                || self.launchpad_drag.is_some())
+        {
+            self.dirty = true;
+            animating = true;
+        }
+        // Smooth Launchpad page transition spring
+        self.launchpad_page_spring.set_target(self.launchpad_page as f32);
+        if self.launchpad_page_spring.step(dt) {
+            self.dirty = true;
+            animating = true;
+        }
+        // Apple OSD smooth value + rubber-band stretch + icon wave pulse springs
+        self.osd_stretch_spring.set_target(0.0);
+        self.osd_pulse_spring.set_target(0.0);
+        if self.osd_banner.is_some() {
+            if self.osd_pct_spring.step(dt) {
+                self.dirty = true;
+                animating = true;
+            }
+            if self.osd_stretch_spring.step(dt) {
+                self.dirty = true;
+                animating = true;
+            }
+            if self.osd_pulse_spring.step(dt) {
+                self.dirty = true;
+                animating = true;
+            }
+        }
+        // Subtle Apple compact pill hover breath
+        let hovering_compact_pill = !self.expanded
+            && !self.launchpad_open
+            && self.osd_banner.is_none()
+            && self.hover_pos.is_some_and(|(hx, hy)| self.pill_rect.contains(hx, hy));
+        self.hover_expand_spring
+            .set_target(if hovering_compact_pill { 1.0 } else { 0.0 });
+        if self.hover_expand_spring.step(dt) {
             self.dirty = true;
             animating = true;
         }
@@ -581,9 +835,8 @@ impl DynamicIslandView {
         let next_secondary = activities.iter().enumerate()
             .find(|(i, _)| *i != primary_index)
             .map(|(_, activity)| activity.clone());
-        let compact_timer_tick = !self.expanded && !self.launchpad_open && self.osd_banner.is_none() && !lan_active && slot.slot == "timer";
-        // Hide secondary bubble alongside the wide Apple timer capsule so it does not collide with top-bar tray icons.
-        let has_secondary = next_secondary.is_some() && !compact_timer_tick;
+        // Allow detached secondary bubble during compact timer too (26 Mac dual Live Activities).
+        let has_secondary = next_secondary.is_some();
         if has_secondary { self.secondary_activity = next_secondary; }
         self.bubble_spring.stiffness = 180.0;
         self.bubble_spring.damping = 16.0;
@@ -651,7 +904,11 @@ impl DynamicIslandView {
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
         let logical_screen_w = self.screen_w as f32 / self.win.dpi_scale.max(0.5);
+        let finder_vis = finder.visible;
+        let is_notch_tick = cfg.island.placement == "notch" && !finder_vis;
         let idle_width = (logical_screen_w * 0.04).clamp(68.0, 112.0);
+        let hover_w = self.hover_expand_spring.value * 7.0;
+        let hover_h = self.hover_expand_spring.value * 2.0;
         let (target_w, target_h) = if self.lan_offer.is_some() {
             (436.0, 214.0)
         } else if self.lan_progress.is_some()
@@ -660,36 +917,36 @@ impl DynamicIslandView {
         {
             (320.0, 42.0)
         } else if self.osd_banner.is_some() {
-            (280.0, 40.0)
+            let stretch = self.osd_stretch_spring.value.clamp(-5.0, 12.0);
+            (296.0 + stretch, if is_notch_tick { 38.0 } else { 40.0 })
         } else if self.expanded {
-            (
-                436.0,
-                if detail_open {
-                    330.0
-                } else if self.active_tab == "media" {
-                    242.0
-                } else {
-                    214.0
-                },
-            )
+            if detail_open {
+                (560.0, 304.0)
+            } else if self.active_tab == "media" {
+                (616.0, 204.0)
+            } else if self.active_tab == "focus" {
+                (568.0, 192.0)
+            } else {
+                (560.0, 204.0)
+            }
         } else if self.launchpad_open {
-            (640.0, 300.0)
+            self.launchpad_panel_dims()
         } else if !self.expanded && slot.slot == "timer" {
-            // Apple live-activity timer capsule: wide dark pill with minimal left timer icon & right time/controls.
-            ((logical_screen_w * 0.36).clamp(480.0, 620.0), 48.0)
+            // Sleek Atoll / 26 Mac timer live activity capsule leaving room for detached music sphere.
+            ((logical_screen_w * 0.22).clamp(336.0, 388.0) + hover_w, 40.0 + hover_h)
         } else {
             (
                 if slot.slot == "idle" {
-                    idle_width
+                    idle_width + hover_w
                 } else {
-                    slot.width
+                    slot.width + hover_w
                 },
-                30.0,
+                (if is_notch_tick { 34.0 } else { 32.0 }) + hover_h,
             )
         };
 
         let expanding = target_w > self.w_spring.value || target_h > self.h_spring.value;
-        let (stiffness, damping) = if expanding { (180.0, 16.0) } else { (180.0, 30.0) };
+        let (stiffness, damping) = if expanding { (235.0, 19.5) } else { (270.0, 28.0) };
         self.w_spring.stiffness = stiffness;
         self.w_spring.damping = damping;
         self.h_spring.stiffness = stiffness;
@@ -727,25 +984,36 @@ impl DynamicIslandView {
             }
         }
         let finder = finder_bar_snapshot();
+        let is_notch_mode = cfg.island.placement == "notch" && !finder.visible && !self.launchpad_open;
         let fallback_y = match cfg.island.placement.as_str() {
             "below" => 34,
             "notch" => 0,
-            _ => 2,
+            _ => 4,
         };
         let target_y = if finder.visible {
             if self.launchpad_open {
-                finder.rect.bottom.max(fallback_y)
+                finder.rect.bottom.max(fallback_y) + 8
             } else {
-                finder.rect.top + ((finder.rect.bottom - finder.rect.top) - (30.0 * self.win.dpi_scale) as i32) / 2
+                finder.rect.top + ((finder.rect.bottom - finder.rect.top) - (32.0 * self.win.dpi_scale) as i32) / 2
             }
-        } else { fallback_y };
+        } else if self.launchpad_open {
+            fallback_y + 12
+        } else {
+            fallback_y
+        };
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
         let need_tall = self.expanded || self.h_spring.value > 58.0;
+        let (lp_w, lp_h) = self.launchpad_panel_dims();
+        let target_win_w = if self.launchpad_open || self.w_spring.value > (Self::WIN_W as f32 - 20.0) {
+            (lp_w.ceil() as i32 + 24).max(Self::WIN_W)
+        } else {
+            Self::WIN_W
+        };
         let target_win_h = if self.lan_offer.is_some() {
             Self::WIN_H_EXPANDED
-        } else if self.launchpad_open || self.h_spring.value > 256.0 {
-            320
+        } else if self.launchpad_open || self.h_spring.value > 350.0 {
+            (lp_h.ceil() as i32 + 24).max(360)
         } else if self.osd_banner.is_some() {
             Self::WIN_H_COMPACT
         } else if detail_open || self.h_spring.value > 248.0 {
@@ -755,11 +1023,11 @@ impl DynamicIslandView {
         } else {
             Self::WIN_H_COMPACT
         };
-        let phys_w = (Self::WIN_W as f32 * self.win.dpi_scale).round() as i32;
+        let phys_w = (target_win_w as f32 * self.win.dpi_scale).round() as i32;
         self.win.set_bounds(
             (self.screen_w - phys_w) / 2,
             target_y,
-            Self::WIN_W,
+            target_win_w,
             target_win_h,
         );
         self.win.show();
@@ -781,7 +1049,7 @@ impl DynamicIslandView {
             .find(|(i, _)| *i != primary_index)
             .map(|(_, activity)| activity.clone())
             .or_else(|| self.secondary_activity.clone())
-            .filter(|_| self.osd_banner.is_none() && !compact_timer && self.bubble_spring.value > 0.02);
+            .filter(|_| self.osd_banner.is_none() && !self.launchpad_open && !lan_banner_active && self.bubble_spring.value > 0.02);
         let tabs = get_visible_tabs(&cfg.island);
         if !tabs.iter().any(|t| t.id == self.active_tab) {
             if let Some(first) = tabs.first() {
@@ -789,10 +1057,12 @@ impl DynamicIslandView {
             }
         }
 
-        let pw = self.w_spring.value.clamp(68.0, 700.0);
-        let ph = self.h_spring.value.clamp(28.0, 336.0);
-        let px = (Self::WIN_W as f32 - pw) * 0.5;
-        let py = 2.0;
+        let max_pw = if self.launchpad_open { lp_w + 16.0 } else { 700.0 };
+        let max_ph = if self.launchpad_open { lp_h + 16.0 } else { 320.0 };
+        let pw = self.w_spring.value.clamp(68.0, max_pw);
+        let ph = self.h_spring.value.clamp(28.0, max_ph);
+        let px = (target_win_w as f32 - pw) * 0.5;
+        let py = if is_notch_mode { 0.0 } else { 2.0 };
         let pill = RectF::new(px, py, pw, ph);
         self.pill_rect = pill;
         let is_expanded = self.expanded
@@ -802,25 +1072,29 @@ impl DynamicIslandView {
             && self.lan_completed.is_none()
             && self.lan_failed_until.is_none()
             && ph > 90.0;
-        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(32.0, 38.0);
-        let bubble_x = pill.right() + 8.0 - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
+        let bubble_d = if is_expanded {
+            36.0
+        } else if compact_timer {
+            38.0
+        } else {
+            34.0
+        };
+        let bubble_gap = if is_expanded { 10.0 } else { 8.0 };
+        let bubble_x = pill.right() + bubble_gap - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
         let bubble_y = if is_expanded {
-            pill.y + 8.0
+            pill.y + 4.0
         } else {
             (pill.cy() - bubble_d * 0.5).max(1.0)
         };
         let bubble = RectF::new(bubble_x, bubble_y, bubble_d, bubble_d);
         self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
+        let sat_d = 30.0;
         let sat_x = if secondary.is_some() && self.osd_banner.is_none() { bubble.right() + 7.0 } else { pill.right() + 8.0 };
-        let sat_y = if is_expanded {
-            pill.y + 10.0
-        } else {
-            (pill.cy() - 14.0).max(1.0)
-        };
-        self.satellite_rect = if self.osd_banner.is_some() || compact_timer || self.launchpad_open || lan_banner_active {
+        let sat_y = (pill.cy() - sat_d * 0.5).max(1.0);
+        self.satellite_rect = if is_expanded || self.osd_banner.is_some() || compact_timer || self.launchpad_open || lan_banner_active {
             RectF::new(0.0, 0.0, 0.0, 0.0)
         } else {
-            RectF::new(sat_x, sat_y, 28.0, 28.0)
+            RectF::new(sat_x, sat_y, sat_d, sat_d)
         };
         let osd_opt = self.osd_banner.clone();
         let timer_running = self.timer_running;
@@ -836,55 +1110,131 @@ impl DynamicIslandView {
         self.notif_max_row = notif_max_row;
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
+        let lp_cols = (cfg.launchpad.columns as usize).clamp(4, 9);
+        let lp_rows = (cfg.launchpad.rows as usize).clamp(3, 6);
+        let lp_icon_sz = cfg.launchpad.icon_size.clamp(38.0, 64.0);
+        let lp_hide_names = cfg.launchpad.hide_app_names;
+        let lp_customizing = self.launchpad_customizing;
+        let lp_hidden_count = cfg.launchpad.hidden.len();
+        let lp_has_dock_order = !self.launchpad_dock_order.is_empty();
+        let lp_using_custom_order = !cfg.launchpad.custom_order.is_empty();
+
         let lp_items: Vec<_> = if self.launchpad_open {
+            let dock_order: &[String] = if cfg.launchpad.sync_mydockfinder {
+                &self.launchpad_dock_order
+            } else {
+                &[]
+            };
             let lp_source = if self.launchpad_query.is_empty() {
-                order_apps(&self.launchpad_apps, &cfg.launchpad.pinned, &cfg.launchpad.recent)
+                order_apps_with_preferences(
+                    &self.launchpad_apps,
+                    &cfg.launchpad.pinned,
+                    &cfg.launchpad.custom_order,
+                    dock_order,
+                    &cfg.launchpad.hidden,
+                    lp_customizing,
+                )
             } else {
                 filter_apps(&self.launchpad_apps, &self.launchpad_query)
             };
-            let page_size = if self.launchpad_query.is_empty() { 16 } else { 12 };
+            let page_size = (lp_cols * lp_rows).max(1);
             let total_pages = lp_source.len().div_ceil(page_size).max(1);
             self.launchpad_total_pages = total_pages;
             self.launchpad_page = self.launchpad_page.min(total_pages - 1);
-            let skip = if self.launchpad_query.is_empty() { self.launchpad_page * page_size } else { 0 };
+            let skip = if self.launchpad_query.is_empty() {
+                self.launchpad_page * page_size
+            } else {
+                0
+            };
+            let icon_px = (lp_icon_sz * self.win.dpi_scale).round().clamp(48.0, 96.0) as i32;
             let mut items: Vec<_> = lp_source
                 .into_iter()
                 .skip(skip)
                 .take(page_size)
                 .map(|app| {
                     let pinned = cfg.launchpad.pinned.iter().any(|p| p.eq_ignore_ascii_case(&app.path));
-                    let bmp = self.launchpad_icon_cache.get_or_extract(&app.path, 48).and_then(|icon| {
+                    let hidden = cfg.launchpad.hidden.iter().any(|h| h.eq_ignore_ascii_case(&app.path));
+                    let bmp = self.launchpad_icon_cache.get_or_extract(&app.path, icon_px).and_then(|icon| {
                         gpu.get_or_upload_bgra(&format!("launchpad:{}", app.path), icon.width, icon.height, &icon.pixels)
                     });
-                    (app.name.clone(), app.path.clone(), pinned, bmp)
+                    (app.name.clone(), app.path.clone(), pinned, hidden, bmp)
                 })
                 .collect();
             if !self.launchpad_query.is_empty() {
                 for file in filter_apps(&self.launchpad_files, &self.launchpad_query)
                     .into_iter()
-                    .take(16usize.saturating_sub(items.len()))
+                    .take(page_size.saturating_sub(items.len()))
                 {
-                    items.push((format!("{} · 文件", file.name), file.path.clone(), false, None));
+                    items.push((file.name.clone(), file.path.clone(), false, false, None));
                 }
             }
             items
         } else {
             Vec::new()
         };
-        let lp_hits: Vec<(RectF, String)> = lp_items.iter().enumerate().map(|(i, (_, path, _, _))| {
-            let col = i % 8; let row = i / 8;
-            (RectF::new(pill.x + 18.0 + col as f32 * 75.0, pill.y + 72.0 + row as f32 * 103.0, 70.0, 96.0), path.clone())
-        }).collect();
-        self.launchpad_hits = lp_hits;
+
+        // Compute Launchpad grid geometry symmetrically inside `pill`
+        let lp_top_bar_h = if lp_customizing { 98.0 } else { 62.0 };
+        let lp_bottom_h = 34.0;
+        let lp_grid_x = pill.x + 36.0;
+        let lp_grid_y = pill.y + lp_top_bar_h;
+        let lp_grid_w = (pill.w - 72.0).max(200.0);
+        let lp_grid_h = (pill.h - lp_top_bar_h - lp_bottom_h).max(160.0);
+        let lp_cell_w = lp_grid_w / lp_cols as f32;
+        let lp_cell_h = lp_grid_h / lp_rows as f32;
+
+        let lp_hits: Vec<(RectF, String)> = lp_items
+            .iter()
+            .enumerate()
+            .map(|(i, (_, path, _, _, _))| {
+                let col = i % lp_cols;
+                let row = i / lp_cols;
+                let cell = RectF::new(
+                    lp_grid_x + col as f32 * lp_cell_w,
+                    lp_grid_y + row as f32 * lp_cell_h,
+                    lp_cell_w,
+                    lp_cell_h,
+                )
+                .inset(4.0, 2.0);
+                (cell, path.clone())
+            })
+            .collect();
+        self.launchpad_hits = lp_hits.clone();
+        let mut lp_ui_hits: Vec<(RectF, LaunchpadUiHit)> = Vec::new();
+        let lp_search_w = (pill.w * 0.40).clamp(260.0, 360.0);
+        let lp_search_rect = RectF::new(pill.cx() - lp_search_w * 0.5, pill.y + 15.0, lp_search_w, 32.0);
+        let lp_search_clear_rect = RectF::new(lp_search_rect.right() - 25.0, lp_search_rect.cy() - 9.0, 18.0, 18.0);
+        self.launchpad_search_rect = if self.launchpad_open {
+            lp_search_rect
+        } else {
+            RectF::new(0.0, 0.0, 0.0, 0.0)
+        };
+        self.launchpad_search_clear_rect = if self.launchpad_open && !self.launchpad_query.is_empty() {
+            lp_search_clear_rect
+        } else {
+            RectF::new(0.0, 0.0, 0.0, 0.0)
+        };
+        let lp_drag_state = self.launchpad_drag.clone();
+        let lp_drag_bmp = lp_drag_state.as_ref().and_then(|(path, _, _, _, moved)| {
+            if *moved {
+                gpu.get_cached_bitmap(&format!("launchpad:{path}"))
+            } else {
+                None
+            }
+        });
         let calc_result = if self.launchpad_open { eval_calc(&self.launchpad_query) } else { None };
         let lp_selected = self.launchpad_selected;
         let lp_page = self.launchpad_page;
         let lp_total_pages = self.launchpad_total_pages;
+        let lp_page_spring_val = self.launchpad_page_spring.value;
         let launchpad_open = self.launchpad_open;
         let launchpad_query = self.launchpad_query.clone();
         let satellite_rect = self.satellite_rect;
         let show_satellite = self.osd_banner.is_none();
         let launchpad_elapsed = self.launchpad_opened_at.elapsed().as_secs_f32();
+        let osd_smooth_pct = self.osd_pct_spring.value.clamp(0.0, 100.0);
+        let osd_pulse = self.osd_pulse_spring.value.clamp(0.0, 1.5);
+        let show_island_shadow = cfg.island.show_shadow;
 
         // Pre-scaled cover tiers (2x for HiDPI): expanded art is 56px,
         // compact wing art is 22px. Cached per cover URL, so a track change
@@ -894,9 +1244,9 @@ impl DynamicIslandView {
             gpu.get_cached_bitmap(&format!("cover:sharp:{}", st.media.cover_url))
                 .and_then(|src| {
                     let (tier, px) = if is_expanded {
-                        ("expanded", 112)
+                        ("expanded_atoll", 176)
                     } else {
-                        ("compact", 44)
+                        ("compact", 48)
                     };
                     gpu.get_or_create_prescaled(
                         &format!("cover:art:{}:{tier}", st.media.cover_url),
@@ -908,12 +1258,19 @@ impl DynamicIslandView {
         } else {
             None
         };
-        let blur_cover = if !st.media.cover_url.is_empty() {
-            gpu.get_cached_bitmap(&format!("cover:blur:{}", st.media.cover_url))
+        let media_accent = if st.media.cover_accent != [0, 0, 0] {
+            Color::rgb_u8(
+                st.media.cover_accent[0],
+                st.media.cover_accent[1],
+                st.media.cover_accent[2],
+                1.0,
+            )
         } else {
-            None
+            Color::rgb_u8(232, 100, 60, 1.0)
         };
-        let cover_luma = st.media.cover_luma;
+        let has_battery = snap.stats.has_battery;
+        let battery_pct = snap.stats.battery_pct;
+        let battery_charging = snap.stats.battery_charging;
         let master_muted = snap.audio.muted;
         let live_pos_sec = if st.media.active {
             if st.media.dur_sec > 1.0 {
@@ -927,127 +1284,390 @@ impl DynamicIslandView {
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let moon = Color::rgb_u8(242, 232, 208, 1.0);
-            let moon_lit = Color::rgb_u8(251, 243, 223, 1.0);
-            let moon_dim = Color::rgb_u8(242, 232, 208, 0.38);
-            let slate_sub = Color::rgb_u8(169, 179, 198, 1.0);
-            let slate_dim = Color::rgb_u8(163, 173, 192, 1.0);
-            let ink_dark = Color::rgb_u8(20, 27, 43, 1.0);
 
             if launchpad_open {
-                c.fill_rounded_rect(pill, 30.0, Color::rgba(11.0/255.0, 13.0/255.0, 19.0/255.0, 0.98));
-                c.stroke_rounded_rect(pill, 30.0, Color::rgba(1.0, 1.0, 1.0, 0.12), 1.0);
-                let search = RectF::new(pill.x + 22.0, pill.y + 16.0, pill.w - 44.0, 42.0);
-                c.fill_rounded_rect(search, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.075));
-                c.draw_phosphor_icon("magnifying-glass", RectF::new(search.x + 9.0, search.cy() - 12.0, 24.0, 24.0), slate_sub, PhosphorWeight::Regular);
+                let dark_t = Theme::DARK;
+                let lp_white = Color::rgba(1.0, 1.0, 1.0, 0.94);
+                let lp_muted = Color::rgba(1.0, 1.0, 1.0, 0.55);
+
+                // Minimalist macOS obsidian dark glass Launchpad shell
+                c.fill_gradient_rounded_rect(
+                    pill,
+                    32.0,
+                    Color::rgb_u8(14, 14, 17, 0.96),
+                    Color::rgb_u8(8, 8, 10, 0.98),
+                );
+                c.draw_line(
+                    pill.x + 32.0,
+                    pill.y + 1.0,
+                    pill.right() - 32.0,
+                    pill.y + 1.0,
+                    Color::rgba(1.0, 1.0, 1.0, 0.10),
+                    1.0,
+                );
+                c.stroke_rounded_rect(pill.inset(0.5, 0.5), 32.0, Color::rgba(1.0, 1.0, 1.0, 0.12), 1.0);
+
+                // Centered minimalist Apple search capsule
+                let search = lp_search_rect;
+                let search_hov = hover_pos.is_some_and(|(hx, hy)| search.contains(hx, hy));
+                c.fill_rounded_rect(search, 16.0, Color::rgba(1.0, 1.0, 1.0, if search_hov || !launchpad_query.is_empty() { 0.11 } else { 0.08 }));
+                c.stroke_rounded_rect(
+                    search,
+                    16.0,
+                    Color::rgba(1.0, 1.0, 1.0, if !launchpad_query.is_empty() { 0.22 } else { 0.12 }),
+                    0.9,
+                );
+                c.draw_phosphor_icon(
+                    "magnifying-glass",
+                    RectF::new(search.x + 11.0, search.cy() - 7.5, 15.0, 15.0),
+                    lp_muted,
+                    PhosphorWeight::Regular,
+                );
                 if launchpad_query.is_empty() {
-                    c.draw_text("搜索应用、算式，或直接拖入快捷方式…", RectF::new(search.x + 42.0, search.y, search.w - 110.0, search.h), 14.0, TextWeight::Normal, slate_dim.with_alpha(0.65), TextAlign::Left);
-                    if lp_total_pages > 1 {
-                        c.draw_text(&format!("滚轮翻页 {}/{}", lp_page + 1, lp_total_pages), RectF::new(search.right() - 108.0, search.y, 94.0, search.h), 11.5, TextWeight::Medium, slate_dim.with_alpha(0.75), TextAlign::Right);
-                    }
+                    c.draw_text(
+                        "搜索",
+                        RectF::new(search.x + 33.0, search.y, search.w - 46.0, search.h),
+                        13.0,
+                        TextWeight::Normal,
+                        Color::rgba(1.0, 1.0, 1.0, 0.42),
+                        TextAlign::Left,
+                    );
                 } else {
-                    c.draw_text(&launchpad_query, RectF::new(search.x + 42.0, search.y, search.w - 90.0, search.h), 16.0, TextWeight::Normal, moon_lit, TextAlign::Left);
+                    let right_reserve = if calc_result.is_some() { 104.0 } else { 32.0 };
+                    c.draw_text(
+                        &launchpad_query,
+                        RectF::new(search.x + 33.0, search.y, (search.w - 33.0 - right_reserve).max(40.0), search.h),
+                        13.5,
+                        TextWeight::Medium,
+                        Color::rgba(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Left,
+                    );
+                    let est_w = launchpad_query.chars().fold(0.0_f32, |acc, ch| {
+                        acc + if ch.is_ascii() { 7.6 } else { 13.6 }
+                    });
+                    let caret_x = (search.x + 35.0 + est_w).min(search.right() - right_reserve - 2.0);
+                    c.fill_rounded_rect(
+                        RectF::new(caret_x, search.cy() - 7.5, 1.8, 15.0),
+                        0.9,
+                        theme.accent,
+                    );
+                    let clr_r = lp_search_clear_rect;
+                    let clr_hov = hover_pos.is_some_and(|(hx, hy)| clr_r.contains(hx, hy));
+                    c.fill_circle(clr_r.cx(), clr_r.cy(), 8.5, Color::rgba(1.0, 1.0, 1.0, if clr_hov { 0.24 } else { 0.14 }));
+                    c.draw_phosphor_icon("x", clr_r.inset(4.5, 4.5), lp_white, PhosphorWeight::Regular);
                 }
-                if let Some(value) = calc_result { c.draw_text(&format!("= {}", value), RectF::new(search.right() - 100.0, search.y, 86.0, search.h), 14.0, TextWeight::SemiBold, theme.accent, TextAlign::Right); }
-                for (i, (name, _path, pinned, bmp)) in lp_items.iter().enumerate() {
-                    let col = i % 8; let row = i / 8;
-                    let tile = RectF::new(pill.x + 18.0 + col as f32 * 75.0, pill.y + 72.0 + row as f32 * 103.0, 70.0, 96.0);
-                    let alpha = ((launchpad_elapsed - i as f32 * 0.018) / 0.13).clamp(0.0, 1.0);
-                    if i == lp_selected { c.fill_rounded_rect(tile, 15.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * alpha)); }
-                    if let Some(icon) = bmp { c.draw_bitmap(icon, RectF::new(tile.cx() - 22.0, tile.y + 7.0, 44.0, 44.0), alpha); }
-                    else { c.fill_rounded_rect(RectF::new(tile.cx() - 20.0, tile.y + 9.0, 40.0, 40.0), 11.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * alpha)); }
-                    if *pinned { c.fill_circle(tile.right() - 10.0, tile.y + 11.0, 3.0, theme.accent.with_alpha(alpha)); }
-                    c.draw_text(name, RectF::new(tile.x + 2.0, tile.y + 56.0, tile.w - 4.0, 30.0), 10.0, TextWeight::Normal, moon.with_alpha(alpha), TextAlign::Center);
+                if let Some(value) = calc_result {
+                    c.draw_text(
+                        &format!("= {value}"),
+                        RectF::new(search.right() - 106.0, search.y, 74.0, search.h),
+                        13.0,
+                        TextWeight::SemiBold,
+                        theme.accent,
+                        TextAlign::Right,
+                    );
+                }
+
+                // Minimal top-right icon buttons (Customize + Settings)
+                let settings_btn = RectF::new(pill.right() - 48.0, pill.y + 17.0, 28.0, 28.0);
+                let s_hov = hover_pos.is_some_and(|(hx, hy)| settings_btn.contains(hx, hy));
+                if s_hov {
+                    c.fill_circle(settings_btn.cx(), settings_btn.cy(), 14.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                }
+                c.draw_phosphor_icon("gear", settings_btn.inset(6.0, 6.0), if s_hov { lp_white } else { lp_muted }, PhosphorWeight::Regular);
+                lp_ui_hits.push((settings_btn, LaunchpadUiHit::Action(AppAction::OpenSettings)));
+
+                if lp_customizing {
+                    let done_btn = RectF::new(settings_btn.x - 60.0, pill.y + 18.0, 52.0, 26.0);
+                    let d_hov = hover_pos.is_some_and(|(hx, hy)| done_btn.contains(hx, hy));
+                    draw_pill_button(c, done_btn, "完成", true, d_hov, &dark_t);
+                    lp_ui_hits.push((done_btn, LaunchpadUiHit::ToggleCustomize));
+                } else {
+                    let custom_btn = RectF::new(settings_btn.x - 36.0, pill.y + 17.0, 28.0, 28.0);
+                    let c_hov = hover_pos.is_some_and(|(hx, hy)| custom_btn.contains(hx, hy));
+                    if c_hov {
+                        c.fill_circle(custom_btn.cx(), custom_btn.cy(), 14.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                    }
+                    c.draw_phosphor_icon("grid-four", custom_btn.inset(6.0, 6.0), if c_hov { lp_white } else { lp_muted }, PhosphorWeight::Regular);
+                    lp_ui_hits.push((custom_btn, LaunchpadUiHit::ToggleCustomize));
+                }
+
+                // Compact customization strip when editing
+                if lp_customizing {
+                    let bar = RectF::new(pill.x + 36.0, pill.y + 56.0, pill.w - 72.0, 32.0);
+                    c.fill_rounded_rect(bar, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.06));
+                    c.stroke_rounded_rect(bar, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.09), 0.8);
+
+                    let mut bx = bar.x + 8.0;
+                    let by = bar.y + 4.0;
+                    let bh = 24.0;
+
+                    for (lbl, cols_v, rows_v) in [("7×5", 7u8, 5u8), ("6×4", 6, 4), ("5×3", 5, 3), ("8×4", 8, 4)] {
+                        let r = RectF::new(bx, by, 42.0, bh);
+                        let active = lp_cols == cols_v as usize && lp_rows == rows_v as usize;
+                        draw_pill_button(c, r, lbl, active, hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy)), &dark_t);
+                        lp_ui_hits.push((r, LaunchpadUiHit::Action(AppAction::LaunchpadSetGrid { cols: cols_v, rows: rows_v })));
+                        bx += 46.0;
+                    }
+                    bx += 6.0;
+                    for (lbl, sz_v) in [("小", 42.0_f32), ("中", 50.0), ("大", 58.0)] {
+                        let r = RectF::new(bx, by, 32.0, bh);
+                        let active = (lp_icon_sz - sz_v).abs() < 3.0;
+                        draw_pill_button(c, r, lbl, active, hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy)), &dark_t);
+                        lp_ui_hits.push((r, LaunchpadUiHit::Action(AppAction::LaunchpadSetIconSize(sz_v))));
+                        bx += 36.0;
+                    }
+                    bx += 6.0;
+                    let name_r = RectF::new(bx, by, 48.0, bh);
+                    draw_pill_button(c, name_r, "名称", !lp_hide_names, hover_pos.is_some_and(|(hx, hy)| name_r.contains(hx, hy)), &dark_t);
+                    lp_ui_hits.push((name_r, LaunchpadUiHit::Action(AppAction::LaunchpadToggleHideNames)));
+                    bx += 54.0;
+
+                    let add_r = RectF::new(bx, by, 36.0, bh);
+                    draw_pill_button(c, add_r, "+", false, hover_pos.is_some_and(|(hx, hy)| add_r.contains(hx, hy)), &dark_t);
+                    lp_ui_hits.push((add_r, LaunchpadUiHit::Action(AppAction::LaunchpadPickAddFiles)));
+                    bx += 42.0;
+
+                    let sync_r = RectF::new(bx, by, 80.0, bh);
+                    draw_pill_button(c, sync_r, "同步 Dock", !lp_using_custom_order && lp_has_dock_order, hover_pos.is_some_and(|(hx, hy)| sync_r.contains(hx, hy)), &dark_t);
+                    lp_ui_hits.push((sync_r, LaunchpadUiHit::Action(AppAction::LaunchpadSyncDockOrder)));
+                    bx += 86.0;
+
+                    if lp_hidden_count > 0 && bx + 68.0 <= bar.right() {
+                        let rest_r = RectF::new(bx, by, 68.0, bh);
+                        draw_pill_button(c, rest_r, &format!("恢复({lp_hidden_count})"), false, hover_pos.is_some_and(|(hx, hy)| rest_r.contains(hx, hy)), &dark_t);
+                        lp_ui_hits.push((rest_r, LaunchpadUiHit::Action(AppAction::LaunchpadRestoreHidden)));
+                    }
+                }
+
+                // Smooth horizontal page-slide offset driven by spring
+                let slide_offset = ((lp_page as f32) - lp_page_spring_val).clamp(-1.2, 1.2) * lp_grid_w * 0.22;
+                let dragged_path = lp_drag_state
+                    .as_ref()
+                    .and_then(|(p, _, _, _, moved)| moved.then_some(p.as_str()));
+
+                for (i, (name, path, pinned, hidden, bmp)) in lp_items.iter().enumerate() {
+                    let Some((base_tile, _)) = lp_hits.get(i) else { continue };
+                    let tile = RectF::new(base_tile.x + slide_offset, base_tile.y, base_tile.w, base_tile.h);
+                    let alpha = ((launchpad_elapsed - (i % lp_cols) as f32 * 0.014) / 0.14).clamp(0.0, 1.0);
+                    let is_drag_src = dragged_path.is_some_and(|dp| dp.eq_ignore_ascii_case(path));
+                    let hov = hover_pos.is_some_and(|(hx, hy)| base_tile.contains(hx, hy));
+                    let item_alpha = if is_drag_src {
+                        0.28 * alpha
+                    } else if *hidden {
+                        0.38 * alpha
+                    } else {
+                        alpha
+                    };
+
+                    if is_drag_src {
+                        c.stroke_rounded_rect(tile.inset(4.0, 2.0), 18.0, theme.accent.with_alpha(0.45), 1.2);
+                    } else if dragged_path.is_some() && hov {
+                        c.fill_rounded_rect(tile.inset(2.0, 1.0), 18.0, theme.accent.with_alpha(0.20));
+                        c.stroke_rounded_rect(tile.inset(2.0, 1.0), 18.0, theme.accent.with_alpha(0.85), 1.4);
+                    } else if hov {
+                        c.fill_rounded_rect(tile.inset(2.0, 1.0), 18.0, Color::rgba(1.0, 1.0, 1.0, 0.08 * alpha));
+                    } else if i == lp_selected && !launchpad_query.is_empty() {
+                        c.fill_rounded_rect(tile.inset(2.0, 1.0), 18.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * alpha));
+                    }
+
+                    let eff_icon = (lp_icon_sz + if hov && !lp_customizing { 4.0 } else { 0.0 })
+                        .min(tile.w - 14.0)
+                        .min(if lp_hide_names { tile.h - 10.0 } else { tile.h - 26.0 })
+                        .max(28.0);
+                    let icon_y = if lp_hide_names {
+                        tile.cy() - eff_icon * 0.5
+                    } else {
+                        tile.y + ((tile.h - 22.0 - eff_icon) * 0.5).max(4.0)
+                    };
+                    let icon_r = RectF::new(tile.cx() - eff_icon * 0.5, icon_y, eff_icon, eff_icon);
+                    let jiggle_deg = if lp_customizing && !is_drag_src {
+                        (launchpad_elapsed * 14.5 + i as f32 * 0.9).sin() * 2.1
+                    } else {
+                        0.0
+                    };
+
+                    if let Some(icon) = bmp {
+                        c.draw_bitmap_rotated(icon, icon_r, item_alpha, jiggle_deg);
+                    } else {
+                        c.fill_rounded_rect(icon_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.10 * item_alpha));
+                        c.stroke_rounded_rect(icon_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * item_alpha), 0.8);
+                        if let Some(ch) = name.chars().next() {
+                            let initial = ch.to_uppercase().to_string();
+                            c.draw_text(&initial, icon_r, (eff_icon * 0.38).max(14.0), TextWeight::SemiBold, Color::rgba(1.0, 1.0, 1.0, 0.88 * item_alpha), TextAlign::Center);
+                        }
+                    }
+
+                    if *pinned && !lp_customizing {
+                        c.fill_circle(icon_r.right() - 2.0, icon_r.y + 2.0, 3.0, theme.accent.with_alpha(alpha));
+                    }
+
+                    if lp_customizing {
+                        let del_r = RectF::new(icon_r.x - 5.0, icon_r.y - 5.0, 18.0, 18.0);
+                        let del_hov = hover_pos.is_some_and(|(hx, hy)| del_r.contains(hx, hy));
+                        let badge_col = if *hidden {
+                            Color::rgb_u8(52, 199, 89, if del_hov { 1.0 } else { 0.9 })
+                        } else {
+                            Color::rgb_u8(255, 69, 58, if del_hov { 1.0 } else { 0.9 })
+                        };
+                        c.fill_circle(del_r.cx(), del_r.cy(), 8.5, badge_col);
+                        c.draw_text(
+                            if *hidden { "+" } else { "×" },
+                            del_r,
+                            11.5,
+                            TextWeight::Bold,
+                            Color::rgba(1.0, 1.0, 1.0, 0.98),
+                            TextAlign::Center,
+                        );
+                        lp_ui_hits.push((del_r.inset(-2.0, -2.0), LaunchpadUiHit::RemoveApp(path.clone())));
+                    }
+
+                    if !lp_hide_names {
+                        c.draw_text_ex(
+                            name,
+                            RectF::new(tile.x + 2.0, icon_r.bottom() + 4.0, tile.w - 4.0, 18.0),
+                            11.0,
+                            TextWeight::Normal,
+                            Color::rgba(1.0, 1.0, 1.0, (if hov { 1.0 } else { 0.88 }) * item_alpha),
+                            TextAlign::Center,
+                            false,
+                            true,
+                        );
+                    }
+                }
+
+                // Bottom pagination bar: centered macOS page dots only (no instructional hint text)
+                let foot_cy = pill.bottom() - 18.0;
+                if lp_total_pages > 1 {
+                    let dot_gap = 14.0;
+                    let dots_w = (lp_total_pages as f32 - 1.0) * dot_gap;
+                    let start_x = pill.cx() - dots_w * 0.5;
+                    for p in 0..lp_total_pages {
+                        let dx = start_x + p as f32 * dot_gap;
+                        let active = p == lp_page;
+                        c.fill_circle(
+                            dx,
+                            foot_cy,
+                            if active { 3.8 } else { 2.8 },
+                            if active { Color::rgba(1.0, 1.0, 1.0, 0.96) } else { Color::rgba(1.0, 1.0, 1.0, 0.26) },
+                        );
+                        lp_ui_hits.push((
+                            RectF::new(dx - 7.0, foot_cy - 10.0, 14.0, 20.0),
+                            LaunchpadUiHit::PageSelect(p),
+                        ));
+                    }
+                    let prev_r = RectF::new(start_x - 38.0, foot_cy - 12.0, 24.0, 24.0);
+                    let next_r = RectF::new(start_x + dots_w + 14.0, foot_cy - 12.0, 24.0, 24.0);
+                    if lp_page > 0 {
+                        let hov = hover_pos.is_some_and(|(hx, hy)| prev_r.contains(hx, hy));
+                        if hov {
+                            c.fill_circle(prev_r.cx(), prev_r.cy(), 11.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                        }
+                        c.draw_text("‹", prev_r, 16.0, TextWeight::Bold, lp_white, TextAlign::Center);
+                        lp_ui_hits.push((prev_r, LaunchpadUiHit::PagePrev));
+                    }
+                    if lp_page + 1 < lp_total_pages {
+                        let hov = hover_pos.is_some_and(|(hx, hy)| next_r.contains(hx, hy));
+                        if hov {
+                            c.fill_circle(next_r.cx(), next_r.cy(), 11.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                        }
+                        c.draw_text("›", next_r, 16.0, TextWeight::Bold, lp_white, TextAlign::Center);
+                        lp_ui_hits.push((next_r, LaunchpadUiHit::PageNext));
+                    }
+                }
+
+                // Floating ghost icon while dragging to reorder
+                if let Some((_, ref name, _, (cx, cy), true)) = lp_drag_state {
+                    let sz = lp_icon_sz + 8.0;
+                    let ghost = RectF::new(cx - sz * 0.5, cy - sz * 0.5, sz, sz);
+                    c.fill_rounded_rect(ghost.inset(-8.0, -8.0), 18.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                    if let Some(ref bmp) = lp_drag_bmp {
+                        c.draw_bitmap(bmp, ghost, 0.92);
+                    }
+                    c.draw_text(name, RectF::new(cx - 48.0, ghost.bottom() + 4.0, 96.0, 16.0), 10.5, TextWeight::SemiBold, lp_white, TextAlign::Center);
                 }
                 return;
             }
 
-            // Corner radius interpolates continuously with pill height
-            // (capsule ph/2 -> expanded card 30) instead of snapping at the
-            // expanded threshold mid-morph.
-            let morph_t = ((ph - 30.0) / 160.0).clamp(0.0, 1.0);
-            // 32 (not 30): continuous corners read slightly smaller at the
-            // same numeric radius, so compensate +2.
-            let radius = (ph * 0.5) * (1.0 - morph_t) + 32.0 * morph_t;
-            // Soft drop shadow
-            c.fill_rounded_rect(
-                RectF::new(pill.x - 2.0, pill.y + 4.0, pill.w + 4.0, pill.h + 2.0),
-                radius + 2.0,
-                Color::rgba(0.0, 0.0, 0.0, 0.44),
-            );
-
-            let is_media_expanded = is_expanded && active_tab == "media";
-            if is_media_expanded {
-                // Full-bleed blurred album cover backdrop (or moonlit mountain gradient fallback)
-                c.fill_rounded_rect(pill, radius, Color::rgb_u8(13, 16, 26, 0.98));
-                if let Some(ref blur_bmp) = blur_cover {
-                    c.fill_rounded_bitmap_cover(pill, radius, blur_bmp);
-                } else {
-                    c.fill_gradient_rounded_rect(
-                        pill,
-                        radius,
-                        Color::rgb_u8(17, 26, 45, 0.98),
-                        Color::rgb_u8(26, 39, 64, 0.98),
+            // Morphing progress: compact capsule (0.0) -> expanded island (1.0)
+            let morph_t = ((ph - 32.0) / 160.0).clamp(0.0, 1.0);
+            let pure_black = Color::rgba(0.0, 0.0, 0.0, 1.0);
+            let pill_rim = Color::rgba(1.0, 1.0, 1.0, 0.11);
+            if is_notch_mode {
+                let top_r = 7.0 + 12.0 * morph_t;
+                let bot_r = 14.0 + 10.0 * morph_t;
+                if show_island_shadow {
+                    c.fill_notch_shape(
+                        RectF::new(pill.x - 2.0, pill.y + 4.0, pill.w + 4.0, pill.h + 2.0),
+                        top_r,
+                        bot_r + 2.0,
+                        Color::rgba(0.0, 0.0, 0.0, 0.44),
                     );
-                    c.fill_circle(pill.right() - 82.0, pill.y + 88.0, 68.0, Color::rgb_u8(246, 227, 180, 0.16));
-                    c.fill_circle(pill.right() - 82.0, pill.y + 88.0, 24.0, Color::rgb_u8(247, 236, 208, 0.28));
                 }
-                // Adaptive scrim darkening: bright covers automatically receive deeper scrim so moon-white serif stays crisp
-                let extra = ((cover_luma - 0.32).max(0.0) * 0.45).min(0.28);
-                c.fill_horizontal_gradient_rounded_rect(
-                    pill,
-                    radius,
-                    Color::rgb_u8(8, 12, 21, (0.80 + extra * 0.45).min(0.94)),
-                    Color::rgb_u8(8, 12, 21, (0.14 + extra * 0.70).min(0.56)),
-                );
-                c.fill_gradient_rounded_rect(
-                    pill,
-                    radius,
-                    Color::rgb_u8(8, 12, 21, (0.16 + extra * 0.45).min(0.45)),
-                    Color::rgb_u8(8, 12, 21, (0.88 + extra * 0.25).min(0.96)),
-                );
-                // Top specular rim + inner hairline border
-                c.draw_line(
-                    pill.x + radius,
-                    pill.y + 1.0,
-                    pill.right() - radius,
-                    pill.y + 1.0,
-                    Color::rgba(1.0, 1.0, 1.0, 0.24),
-                    1.0,
-                );
-                c.stroke_rounded_rect(
-                    pill.inset(0.5, 0.5),
-                    radius,
-                    Color::rgba(1.0, 1.0, 1.0, 0.11),
-                    1.0,
-                );
+                c.fill_notch_shape(pill, top_r, bot_r, pure_black);
             } else {
-                c.fill_rounded_rect(pill, radius, Color::rgba(0.0, 0.0, 0.0, 1.0));
+                let radius = (ph * 0.5) * (1.0 - morph_t) + 24.0 * morph_t;
+                if show_island_shadow {
+                    c.fill_rounded_rect(
+                        RectF::new(pill.x - 2.0, pill.y + 4.0, pill.w + 4.0, pill.h + 2.0),
+                        radius + 2.0,
+                        Color::rgba(0.0, 0.0, 0.0, 0.44),
+                    );
+                }
+                c.fill_rounded_rect(pill, radius, pure_black);
+                c.stroke_rounded_rect(pill.inset(0.5, 0.5), radius, pill_rim, 1.0);
             }
 
             if let Some(activity) = secondary.as_ref() {
                 let progress = self.bubble_spring.value.clamp(0.0, 1.0);
                 if progress < 0.96 {
                     let neck_half = (bubble_d * 0.28 * (1.0 - progress)).max(1.0);
-                    c.fill_liquid_neck(pill.right() - 1.0, self.bubble_rect.cx(), self.bubble_rect.cy(), neck_half, Color::rgba(0.0, 0.0, 0.0, 1.0));
+                    c.fill_liquid_neck(pill.right() - 1.0, self.bubble_rect.cx(), self.bubble_rect.cy(), neck_half, pure_black);
                 }
-                let radius = bubble_d * 0.5 * progress;
-                c.fill_circle(self.bubble_rect.cx(), self.bubble_rect.cy(), radius, Color::rgba(0.0, 0.0, 0.0, 1.0));
+                let br = bubble_d * 0.5 * progress;
+                let b_hov = hover_pos.is_some_and(|(hx, hy)| self.bubble_rect.contains(hx, hy));
+                c.fill_circle(self.bubble_rect.cx(), self.bubble_rect.cy(), br, pure_black);
+                if !is_notch_mode && progress > 0.3 {
+                    c.stroke_circle(
+                        self.bubble_rect.cx(),
+                        self.bubble_rect.cy(),
+                        (br - 0.5).max(1.0),
+                        Color::rgba(1.0, 1.0, 1.0, if b_hov { 0.28 } else { 0.12 }),
+                        1.0,
+                    );
+                }
                 if progress > 0.55 {
                     if activity.kind == ActivityKind::Media && !st.media.cover_url.is_empty() {
                         if let Some(ref bmp) = sharp_cover {
-                            let art = RectF::new(self.bubble_rect.cx() - radius * 0.68, self.bubble_rect.cy() - radius * 0.68, radius * 1.36, radius * 1.36);
-                            c.fill_rounded_bitmap_cover(art, art.w * 0.5, bmp);
+                            let art_r = br * 0.66;
+                            let art = RectF::new(
+                                self.bubble_rect.cx() - art_r,
+                                self.bubble_rect.cy() - art_r,
+                                art_r * 2.0,
+                                art_r * 2.0,
+                            );
+                            c.fill_rounded_bitmap_cover(art, art_r, bmp);
+                            c.stroke_circle(self.bubble_rect.cx(), self.bubble_rect.cy(), art_r + 0.5, media_accent, 1.4);
                         } else {
-                            c.draw_island_tab_icon("media", self.bubble_rect, moon);
+                            c.draw_island_tab_icon("media", self.bubble_rect, media_accent);
                         }
                     } else if activity.kind == ActivityKind::Media {
-                        c.draw_island_tab_icon("media", self.bubble_rect, moon);
+                        c.draw_island_tab_icon("media", self.bubble_rect, media_accent);
                     } else if activity.kind == ActivityKind::Timer {
-                        c.fill_circle(self.bubble_rect.cx() - 8.0, self.bubble_rect.cy(), 3.0, theme.accent);
-                        let mins = activity.badge_text.split(':').next().unwrap_or("0");
-                        c.draw_text(mins, RectF::new(self.bubble_rect.x + 11.0, self.bubble_rect.y, bubble_d - 12.0, bubble_d), 10.0, TextWeight::Bold, moon, TextAlign::Center);
+                        let remain = if timer_total_sec > 0 {
+                            timer_remaining_sec as f32 / timer_total_sec as f32
+                        } else {
+                            0.0
+                        };
+                        let sweep = (1.0 - remain) * std::f32::consts::TAU;
+                        let ring_box = RectF::new(
+                            self.bubble_rect.cx() - br * 0.66,
+                            self.bubble_rect.cy() - br * 0.66,
+                            br * 1.32,
+                            br * 1.32,
+                        );
+                        c.draw_apple_timer_ring(ring_box, remain, timer_running, sweep);
                     } else {
-                        c.draw_island_tab_icon(&activity.tab, self.bubble_rect, moon);
+                        c.draw_island_tab_icon(&activity.tab, self.bubble_rect, Color::rgba(1.0, 1.0, 1.0, 0.92));
                     }
                 }
             }
@@ -1111,20 +1731,20 @@ impl DynamicIslandView {
                 } else if let Some(osd) = osd_opt {
                     let green = Color::rgb_u8(93, 230, 145, 1.0);
                     let red = Color::rgb_u8(255, 86, 92, 1.0);
-                    let icon_cx = pill.x + 23.0;
+                    let icon_cx = pill.x + 24.0;
                     let icon_cy = pill.cy();
                     match osd.kind {
-                        BannerKind::Volume => c.draw_phosphor_icon(
-                            if osd.muted { "speaker-slash" } else { "speaker-high" },
+                        BannerKind::Volume => c.draw_apple_volume_icon(
                             RectF::new(icon_cx - 12.0, icon_cy - 12.0, 24.0, 24.0),
-                            if osd.muted { theme.danger } else { moon },
-                            PhosphorWeight::Duotone,
+                            osd.pct,
+                            osd.muted,
+                            if osd.muted { red } else { white },
+                            osd_pulse,
                         ),
-                        BannerKind::Brightness => c.draw_phosphor_icon(
-                            "sun",
+                        BannerKind::Brightness => c.draw_apple_brightness_icon(
                             RectF::new(icon_cx - 12.0, icon_cy - 12.0, 24.0, 24.0),
-                            moon,
-                            PhosphorWeight::Duotone,
+                            osd_smooth_pct,
+                            Color::rgb_u8(255, 246, 224, 0.98),
                         ),
                         BannerKind::Charging => c.draw_phosphor_icon(
                             "lightning",
@@ -1145,31 +1765,31 @@ impl DynamicIslandView {
                     }
                     let pct_str = if matches!(osd.kind, BannerKind::Volume) && osd.muted { "静音".into() } else { format!("{}%", osd.pct) };
                     if matches!(osd.kind, BannerKind::Volume | BannerKind::Brightness) {
-                        // 16-segment macOS-style HUD bar with smooth fractional tip brightness.
-                        let seg_count = 16usize;
-                        let gap = 2.0;
-                        let total_w = (pill.w - 110.0).max(80.0);
-                        let seg_w = (total_w - gap * (seg_count as f32 - 1.0)) / seg_count as f32;
-                        let start_x = pill.x + 50.0;
-                        let seg_y = pill.cy() - 3.0;
-                        let lit = if osd.muted { 0.0 } else { (osd.pct as f32 / 100.0) * seg_count as f32 };
-                        let active_col = if osd.muted { theme.danger } else { moon };
-                        let off_col = Color::rgba(1.0, 1.0, 1.0, 0.16);
-                        for i in 0..seg_count {
-                            let seg_r = RectF::new(start_x + i as f32 * (seg_w + gap), seg_y, seg_w, 6.0);
-                            let fill = (lit - i as f32).clamp(0.0, 1.0);
-                            let col = if osd.muted {
-                                off_col
-                            } else if fill >= 0.99 {
-                                active_col
-                            } else if fill > 0.05 {
-                                active_col.with_alpha(0.16 + fill * 0.84)
+                        // Modern Apple continuous capsule HUD slider with smooth spring tracking
+                        let track_x = pill.x + 48.0;
+                        let track_w = (pill.w - 106.0).max(80.0);
+                        let track_h = 6.5;
+                        let track = RectF::new(track_x, pill.cy() - track_h * 0.5, track_w, track_h);
+                        c.fill_rounded_rect(track, track_h * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.16));
+                        let ratio = if osd.muted { 0.0 } else { (osd_smooth_pct / 100.0).clamp(0.0, 1.0) };
+                        if ratio > 0.008 {
+                            let fill_w = (track.w * ratio).max(track_h);
+                            let fill_r = RectF::new(track.x, track.y, fill_w.min(track.w), track_h);
+                            let (c_left, c_right) = if osd.kind == BannerKind::Brightness {
+                                (Color::rgb_u8(255, 242, 206, 0.96), Color::rgb_u8(255, 252, 244, 1.0))
                             } else {
-                                off_col
+                                (Color::rgba(0.92, 0.94, 0.99, 0.94), Color::rgba(1.0, 1.0, 1.0, 1.0))
                             };
-                            c.fill_rounded_rect(seg_r, 1.6, col);
+                            c.fill_horizontal_gradient_rounded_rect(fill_r, track_h * 0.5, c_left, c_right);
                         }
-                        c.draw_text(&pct_str, RectF::new(pill.right() - 52.0, pill.y, 40.0, pill.h), 11.0, TextWeight::Bold, if osd.muted { theme.danger } else { white }, TextAlign::Right);
+                        c.draw_text(
+                            &pct_str,
+                            RectF::new(pill.right() - 52.0, pill.y, 40.0, pill.h),
+                            11.5,
+                            TextWeight::SemiBold,
+                            if osd.muted { red } else { white.with_alpha(0.92) },
+                            TextAlign::Right,
+                        );
                     } else {
                         if osd.kind != BannerKind::TimerDone {
                             c.draw_text(&osd.label, RectF::new(pill.x + 43.0, pill.y, 96.0, pill.h), 12.0, TextWeight::SemiBold, white, TextAlign::Left);
@@ -1185,44 +1805,72 @@ impl DynamicIslandView {
                     }
                 } else {
                     if slot.slot == "timer" {
-                        // Apple Dynamic Island minimal timer UI: clean green open-arc timer on left,
-                        // crisp M:SS + thin bar + two round dark buttons on right.
-                        let apple_green = Color::rgb_u8(76, 217, 100, 1.0);
-                        c.draw_phosphor_icon(
-                            "apple-timer",
-                            RectF::new(pill.x + 22.0, pill.cy() - 13.0, 26.0, 26.0),
-                            apple_green,
-                            PhosphorWeight::Regular,
-                        );
+                        // Minimal Atoll Timer Live Activity:
+                        // Left: green/amber radial ring (no redundant text label).
+                        // Right: crisp white countdown + hairline progress bar + two dark-gray circular buttons.
+                        let pad_x = if is_notch_mode { 18.0 } else { 12.0 };
+                        let timer_green = if timer_running {
+                            Color::rgb_u8(48, 209, 88, 1.0)
+                        } else {
+                            Color::rgb_u8(255, 159, 10, 0.85)
+                        };
+                        let remain = if timer_total_sec > 0 {
+                            (timer_remaining_sec as f32 / timer_total_sec as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let sweep_angle = (1.0 - remain) * std::f32::consts::TAU;
+                        let ring_rect = RectF::new(pill.x + pad_x, pill.cy() - 12.0, 24.0, 24.0);
+                        c.draw_apple_timer_ring(ring_rect, remain, timer_running, sweep_angle);
+
                         let mins = timer_remaining_sec / 60;
                         let secs = timer_remaining_sec % 60;
-                        let pause = RectF::new(pill.right() - 78.0, pill.cy() - 14.0, 28.0, 28.0);
-                        let close = RectF::new(pill.right() - 42.0, pill.cy() - 14.0, 28.0, 28.0);
-                        let time_r = RectF::new(pause.x - 104.0, pill.y + 4.0, 92.0, 30.0);
-                        c.draw_text(&format!("{mins}:{secs:02}"), time_r, 23.0, TextWeight::Bold, white, TextAlign::Right);
-                        let track = RectF::new(pause.x - 74.0, pill.bottom() - 10.0, 62.0, 2.5);
-                        c.fill_rounded_rect(track, 1.25, Color::rgba(1.0, 1.0, 1.0, 0.16));
-                        let remain = if timer_total_sec > 0 { timer_remaining_sec as f32 / timer_total_sec as f32 } else { 0.0 };
-                        c.fill_rounded_rect(RectF::new(track.x, track.y, track.w * remain.clamp(0.0, 1.0), track.h), 1.25, apple_green);
-                        let p_col = if hover_pos.is_some_and(|(hx, hy)| pause.contains(hx, hy)) { Color::rgb_u8(62, 65, 72, 1.0) } else { Color::rgb_u8(40, 42, 47, 1.0) };
-                        let c_col = if hover_pos.is_some_and(|(hx, hy)| close.contains(hx, hy)) { Color::rgb_u8(62, 65, 72, 1.0) } else { Color::rgb_u8(40, 42, 47, 1.0) };
-                        c.fill_circle(pause.cx(), pause.cy(), 14.0, p_col);
-                        c.fill_circle(close.cx(), close.cy(), 14.0, c_col);
-                        c.draw_phosphor_icon(if timer_running { "pause" } else { "play" }, pause.inset(7.0, 7.0), white, PhosphorWeight::Fill);
-                        c.draw_phosphor_icon("x", close.inset(7.5, 7.5), white, PhosphorWeight::Regular);
+                        let close = RectF::new(pill.right() - pad_x - 24.0, pill.cy() - 12.0, 24.0, 24.0);
+                        let pause = RectF::new(close.x - 32.0, pill.cy() - 12.0, 24.0, 24.0);
+                        let time_r = RectF::new(pause.x - 76.0, pill.cy() - 14.0, 66.0, 19.0);
+                        c.draw_text(
+                            &format!("{mins}:{secs:02}"),
+                            time_r,
+                            16.0,
+                            TextWeight::Bold,
+                            white,
+                            TextAlign::Right,
+                        );
+                        let mini_bar = RectF::new(pause.x - 52.0, pill.cy() + 7.5, 42.0, 2.5);
+                        c.fill_rounded_rect(mini_bar, 1.25, Color::rgba(1.0, 1.0, 1.0, 0.18));
+                        if remain > 0.01 {
+                            c.fill_rounded_rect(
+                                RectF::new(mini_bar.x, mini_bar.y, (mini_bar.w * remain).max(2.5), mini_bar.h),
+                                1.25,
+                                timer_green,
+                            );
+                        }
+
+                        let p_hov = hover_pos.is_some_and(|(hx, hy)| pause.contains(hx, hy));
+                        let c_hov = hover_pos.is_some_and(|(hx, hy)| close.contains(hx, hy));
+                        c.fill_circle(pause.cx(), pause.cy(), 12.0, Color::rgba(1.0, 1.0, 1.0, if p_hov { 0.26 } else { 0.15 }));
+                        c.fill_circle(close.cx(), close.cy(), 12.0, Color::rgba(1.0, 1.0, 1.0, if c_hov { 0.26 } else { 0.15 }));
+                        c.draw_phosphor_icon(
+                            if timer_running { "pause" } else { "play" },
+                            pause.inset(6.5, 6.5),
+                            white,
+                            PhosphorWeight::Fill,
+                        );
+                        c.draw_phosphor_icon("x", close.inset(7.0, 7.0), white, PhosphorWeight::Regular);
                         hits.push(Hit { rect: pause, action: AppAction::IslandTimerToggle });
                         hits.push(Hit { rect: close, action: AppAction::IslandTimerCancel });
                     } else {
-                    // Compact media: circular cover on left + live lyric/title in center + orange bars on right.
+                    // Compact media: circular cover on left + live lyric/title in center + album-accent equalizer bars on right.
                     if slot.slot == "media" {
-                        let art = RectF::new(pill.x + 8.0, pill.cy() - 11.0, 22.0, 22.0);
+                        let pad_x = if is_notch_mode { 16.0 } else { 8.0 };
+                        let art = RectF::new(pill.x + pad_x, pill.cy() - 11.0, 22.0, 22.0);
                         if let Some(ref bmp) = sharp_cover {
                             c.fill_rounded_bitmap_cover(art, 11.0, bmp);
                         } else {
                             c.fill_circle(art.cx(), art.cy(), 11.0, Color::rgb_u8(52, 58, 72, 1.0));
-                            c.fill_circle(art.cx() + 2.0, art.cy() - 2.0, 4.0, moon.with_alpha(0.8));
+                            c.fill_circle(art.cx() + 2.0, art.cy() - 2.0, 4.0, media_accent.with_alpha(0.85));
                         }
-                        let base_x = pill.right() - 28.0;
+                        let base_x = pill.right() - pad_x - 16.0;
                         let cy = pill.cy();
                         for i in 0..4 {
                             let phase = wave_phase + i as f32 * 1.45;
@@ -1234,7 +1882,7 @@ impl DynamicIslandView {
                             c.fill_rounded_rect(
                                 RectF::new(base_x + i as f32 * 4.0, cy - h * 0.5, 2.5, h),
                                 1.25,
-                                Color::rgb_u8(255, 145, 62, 1.0),
+                                media_accent,
                             );
                         }
                         let lyric_text = if !slot.badge_text.is_empty() {
@@ -1243,22 +1891,22 @@ impl DynamicIslandView {
                             st.media.title.as_str()
                         };
                         if !lyric_text.is_empty() && pill.w > 110.0 {
-                            c.draw_serif_text(
+                            c.draw_text(
                                 lyric_text,
-                                RectF::new(art.right() + 8.0, pill.y, (base_x - art.right() - 16.0).max(40.0), pill.h - 2.0),
-                                12.5,
-                                TextWeight::SemiBold,
-                                moon_lit,
+                                RectF::new(art.right() + 8.0, pill.y, (base_x - art.right() - 16.0).max(40.0), pill.h - 1.5),
+                                12.0,
+                                TextWeight::Medium,
+                                white,
                                 TextAlign::Center,
                             );
                         }
                         if st.media.dur_sec > 1.0 {
                             let ratio = (live_pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32;
-                            let track_w = (pill.w - 36.0).max(20.0);
-                            let track_x = pill.x + 18.0;
+                            let track_w = (pill.w - pad_x * 2.0 - 16.0).max(20.0);
+                            let track_x = pill.x + pad_x + 8.0;
                             let track_y = pill.bottom() - 2.4;
                             c.fill_rounded_rect(RectF::new(track_x, track_y, track_w, 1.5), 0.75, Color::rgba(1.0, 1.0, 1.0, 0.12));
-                            c.fill_rounded_rect(RectF::new(track_x, track_y, track_w * ratio, 1.5), 0.75, moon.with_alpha(0.85));
+                            c.fill_rounded_rect(RectF::new(track_x, track_y, track_w * ratio, 1.5), 0.75, media_accent.with_alpha(0.88));
                         }
                     } else if slot.slot != "idle" {
                         let dot_col = if slot.is_alert {
@@ -1293,393 +1941,433 @@ impl DynamicIslandView {
                             TextAlign::Center,
                         );
                     }
-                    if show_satellite {
+                    if show_satellite && !satellite_rect.w.is_nan() && satellite_rect.w > 1.0 {
                         let r = satellite_rect;
-                        c.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::rgba(0.0, 0.0, 0.0, 0.86));
-                        c.draw_phosphor_icon("grid-four", r.inset(3.0, 3.0), moon_lit, PhosphorWeight::Fill);
+                        let s_hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                        c.fill_circle(r.cx(), r.cy(), r.w * 0.5, pure_black);
+                        if !is_notch_mode {
+                            c.stroke_circle(
+                                r.cx(),
+                                r.cy(),
+                                r.w * 0.5 - 0.5,
+                                Color::rgba(1.0, 1.0, 1.0, if s_hov { 0.28 } else { 0.12 }),
+                                1.0,
+                            );
+                        }
+                        c.draw_phosphor_icon("grid-four", r.inset(7.5, 7.5), Color::rgba(1.0, 1.0, 1.0, 0.88), PhosphorWeight::Fill);
                     }
                     }
                 }
                 return;
             }
 
-            // ---- Expanded Media (Moonlit Vinyl Liner-Notes Layout — merged top row, zero wasted height!) ----
-            if active_tab == "media" {
-                let pad_x = 18.0;
-                let pad_top = 16.0;
-                let inner_x = pill.x + pad_x;
-                let inner_w = pill.w - pad_x * 2.0;
-
-                // Row 1: 56x56 Cover + Serif Title/Artist + 28x28 Icon Tabs + 4-bar Moon-White Equalizer
-                let art = RectF::new(inner_x, pill.y + pad_top, 56.0, 56.0);
-                if let Some(ref bmp) = sharp_cover {
-                    c.fill_rounded_bitmap_cover(art, 11.0, bmp);
-                } else {
-                    c.fill_gradient_rounded_rect(
-                        art,
-                        10.0,
-                        Color::rgb_u8(38, 54, 82, 0.96),
-                        Color::rgb_u8(16, 24, 42, 0.98),
-                    );
-                    c.fill_circle(art.cx() + 8.0, art.cy() - 8.0, 11.0, moon.with_alpha(0.75));
-                }
-                c.stroke_rounded_rect(art, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.18), 1.0);
-
-                // Right-aligned equalizer (4 bars) + icon tabs (28x28 each)
-                let eq_w = 22.0;
-                let eq_x = pill.right() - pad_x - eq_w;
-                let eq_cy = pill.y + pad_top + 14.0;
-                for i in 0..4 {
-                    let h = if st.media.playing {
-                        let phase = wave_phase + i as f32 * 1.35;
-                        4.0 + ((phase.sin() * 0.5 + 0.5) * 11.0)
-                    } else {
-                        3.5
-                    };
-                    c.fill_rounded_rect(
-                        RectF::new(eq_x + i as f32 * 5.2, eq_cy - h * 0.5, 2.2, h),
-                        1.1,
-                        moon,
-                    );
-                }
-
-                let shown_tabs: Vec<_> = tabs.iter().take(5).collect();
-                let tabs_total_w = shown_tabs.len() as f32 * 28.0;
-                let mut tx = eq_x - 8.0 - tabs_total_w;
-                for t in &shown_tabs {
-                    let tr = RectF::new(tx, pill.y + pad_top, 28.0, 28.0);
-                    let active = t.id == active_tab;
-                    let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
-                    if active {
-                        c.fill_rounded_rect(tr, 14.0, moon.with_alpha(0.15));
-                    } else if hov {
-                        c.fill_rounded_rect(tr, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
-                    }
-                    c.draw_island_tab_icon(
-                        &t.id,
-                        tr,
-                        if active { moon } else { slate_dim },
-                    );
-                    tab_hits.push((tr, t.id.clone()));
-                    tx += 28.0;
-                }
-
-                // Title (Noto Serif SC 16px Bold) & Artist (12px slate) between cover and tabs
-                let meta_x = art.right() + 12.0;
-                let meta_w = (eq_x - 8.0 - tabs_total_w - meta_x - 6.0).max(60.0);
-                let title = if st.media.title.is_empty() {
-                    "当前无媒体播放"
-                } else {
-                    &st.media.title
-                };
-                let artist = if st.media.artist.is_empty() {
-                    if st.media.app_name.is_empty() {
-                        "等待音频同步"
-                    } else {
-                        &st.media.app_name
-                    }
-                } else {
-                    &st.media.artist
-                };
-                c.draw_serif_text(
-                    title,
-                    RectF::new(meta_x, art.y + 6.0, meta_w, 24.0),
-                    16.0,
-                    TextWeight::Bold,
-                    white,
-                    TextAlign::Left,
-                );
-                c.draw_text(
-                    artist,
-                    RectF::new(meta_x, art.y + 31.0, meta_w, 18.0),
-                    12.0,
-                    TextWeight::Normal,
-                    slate_sub,
-                    TextAlign::Left,
-                );
-
-                // Row 2: Frameless 22px Serif Karaoke Lyric + 13px Next Line
-                let lyric_y = pill.y + 92.0;
-                let lyric_rect = RectF::new(inner_x, lyric_y, inner_w, 34.0);
-                let live_lyric_pos = (live_pos_sec + st.media.lyric_offset_sec).max(0.0);
-                if !st.media.lyric_words.is_empty() {
-                    let word_slices: Vec<(&str, f64, f64)> = st
-                        .media
-                        .lyric_words
-                        .iter()
-                        .map(|w| (w.text.as_str(), w.start_sec, w.dur_sec))
-                        .collect();
-                    c.draw_serif_text_karaoke_words(
-                        &word_slices,
-                        live_lyric_pos,
-                        lyric_rect,
-                        22.0,
-                        TextWeight::Bold,
-                        moon_dim,
-                        moon_lit,
-                    );
-                } else {
-                    let cur_lyric = if !st.media.lyric_cur.is_empty() {
-                        st.media.lyric_cur.as_str()
-                    } else if st.media.active {
-                        title
-                    } else {
-                        "打开波点音乐开始播放"
-                    };
-                    let live_prog = if st.media.lyric_cur.is_empty() {
-                        1.0
-                    } else if st.media.lyric_line_end > st.media.lyric_line_start {
-                        let span = (st.media.lyric_line_end - st.media.lyric_line_start).max(0.4);
-                        ((live_lyric_pos - st.media.lyric_line_start) / span).clamp(0.0, 1.0) as f32
-                    } else {
-                        st.media.lyric_progress
-                    };
-                    c.draw_serif_text_karaoke(
-                        cur_lyric,
-                        lyric_rect,
-                        22.0,
-                        TextWeight::Bold,
-                        moon_dim,
-                        moon_lit,
-                        live_prog,
-                    );
-                }
-                let next_lyric = if !st.media.lyric_next.is_empty() {
-                    st.media.lyric_next.as_str()
-                } else if st.media.lyric_offset_sec.abs() > 0.05 {
-                    ""
-                } else {
-                    ""
-                };
-                if !next_lyric.is_empty() {
-                    c.draw_serif_text(
-                        next_lyric,
-                        RectF::new(inner_x, lyric_y + 35.0, inner_w, 22.0),
-                        13.0,
-                        TextWeight::Normal,
-                        slate_dim,
-                        TextAlign::Left,
-                    );
-                }
-
-                // Row 3: 2px Hairline Progress Bar + mm:ss timestamps
-                let pbar_row_y = pill.bottom() - 68.0;
-                let fmt_ms = |secs: f64| -> String {
-                    let s = secs.max(0.0).floor() as u64;
-                    format!("{}:{:02}", s / 60, s % 60)
-                };
-                let pos_str = fmt_ms(live_pos_sec);
-                let dur_str = fmt_ms(st.media.dur_sec);
-                c.draw_text(
-                    &pos_str,
-                    RectF::new(inner_x, pbar_row_y, 34.0, 16.0),
-                    11.0,
-                    TextWeight::Normal,
-                    slate_dim,
-                    TextAlign::Left,
-                );
-                c.draw_text(
-                    &dur_str,
-                    RectF::new(inner_x + inner_w - 34.0, pbar_row_y, 34.0, 16.0),
-                    11.0,
-                    TextWeight::Normal,
-                    slate_dim,
-                    TextAlign::Right,
-                );
-                let ratio = if st.media.dur_sec > 1.0 {
-                    (live_pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                };
-                let pbar = RectF::new(inner_x + 40.0, pbar_row_y + 7.0, inner_w - 80.0, 2.0);
-                c.fill_rounded_rect(pbar, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
-                c.fill_rounded_rect(
-                    RectF::new(pbar.x, pbar.y, pbar.w * ratio, pbar.h),
-                    1.0,
-                    moon,
-                );
-
-                // Row 4: Three-column Controls (Left: -0.5/+0.5, Center: Prev / 38px Solid Moon Play / Next, Right: Mute)
-                let ctrl_cy = pill.bottom() - 29.0;
-                let nud_minus = RectF::new(inner_x, ctrl_cy - 16.0, 40.0, 32.0);
-                let nud_plus = RectF::new(inner_x + 40.0, ctrl_cy - 16.0, 40.0, 32.0);
-                for (r, lbl, delta) in [(nud_minus, "−0.5", -0.5), (nud_plus, "+0.5", 0.5)] {
-                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                    if hov {
-                        c.fill_rounded_rect(r.inset(2.0, 4.0), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
-                    }
-                    c.draw_text(
-                        lbl,
-                        r,
-                        12.0,
-                        TextWeight::Medium,
-                        if hov { moon } else { Color::rgb_u8(154, 164, 184, 1.0) },
-                        TextAlign::Center,
-                    );
-                    hits.push(Hit {
-                        rect: r,
-                        action: AppAction::LyricOffsetNudge(delta),
-                    });
-                }
-
-                let cx = pill.cx();
-                let prev_r = RectF::new(cx - 72.0, ctrl_cy - 18.0, 40.0, 36.0);
-                let play_r = RectF::new(cx - 19.0, ctrl_cy - 19.0, 38.0, 38.0);
-                let next_r = RectF::new(cx + 32.0, ctrl_cy - 18.0, 40.0, 36.0);
-
-                for (r, kind, act) in [(prev_r, "prev", "prev"), (next_r, "next", "next")] {
-                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
-                    if hov {
-                        c.fill_rounded_rect(r, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
-                    }
-                    c.draw_transport_icon(kind, r, white);
-                    hits.push(Hit {
-                        rect: r,
-                        action: AppAction::MediaControl(act),
-                    });
-                }
-
-                // Sole solid circle: 38x38 moon-white Play/Pause button
-                let play_hov = hover_pos.is_some_and(|(hx, hy)| play_r.contains(hx, hy));
-                c.fill_rounded_rect(
-                    play_r,
-                    19.0,
-                    if play_hov { moon_lit } else { moon },
-                );
-                c.draw_transport_icon(
-                    if st.media.playing { "pause" } else { "play" },
-                    play_r,
-                    ink_dark,
-                );
-                hits.push(Hit {
-                    rect: play_r,
-                    action: AppAction::MediaControl("toggle"),
-                });
-
-                // Right column: Mute / Volume toggle (keeps 3-column symmetry + practical control)
-                let mute_r = RectF::new(inner_x + inner_w - 40.0, ctrl_cy - 18.0, 40.0, 36.0);
-                let mute_hov = hover_pos.is_some_and(|(hx, hy)| mute_r.contains(hx, hy));
-                if mute_hov {
-                    c.fill_rounded_rect(mute_r, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
-                }
-                c.draw_transport_icon(
-                    if master_muted { "muted" } else { "volume" },
-                    mute_r,
-                    if master_muted { moon } else { white.with_alpha(0.88) },
-                );
-                hits.push(Hit {
-                    rect: mute_r,
-                    action: AppAction::ToggleMasterMute,
-                });
-                return;
-            }
-
-            // ---- Expanded Multi-Tab Panel (non-media tabs) ----
-            let tab_y = pill.y + 12.0;
-            let mut tx = pill.x + 14.0;
+            // ---- Unified 34px Atoll Icon Header (ALL expanded tabs) ----
+            let hdr_pad_x = if is_notch_mode { 32.0 } else { 18.0 };
+            let hdr_y = pill.y + 8.0;
+            let mut tx = pill.x + hdr_pad_x;
             for t in &tabs {
-                let tw = (t.label.chars().count() as f32 * 13.0 + 22.0).clamp(54.0, 84.0);
-                let tr = RectF::new(tx, tab_y, tw, 24.0);
+                let tr = RectF::new(tx, hdr_y, 28.0, 28.0);
                 let active = t.id == active_tab;
                 let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
-                let bg = if active {
-                    moon.with_alpha(0.18)
+                if active {
+                    c.fill_rounded_rect(tr, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.13));
                 } else if hov {
-                    Color::rgba(1.0, 1.0, 1.0, 0.10)
-                } else {
-                    Color::rgba(0.0, 0.0, 0.0, 0.0)
-                };
-                c.fill_rounded_rect(tr, 12.0, bg);
-                c.draw_text(
-                    &t.label,
+                    c.fill_rounded_rect(tr, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                }
+                c.draw_island_tab_icon(
+                    &t.id,
                     tr,
-                    11.5,
-                    if active { TextWeight::SemiBold } else { TextWeight::Normal },
-                    if active { moon } else { muted },
-                    TextAlign::Center,
+                    if active || hov { white } else { Color::rgba(1.0, 1.0, 1.0, 0.52) },
                 );
                 tab_hits.push((tr, t.id.clone()));
-                tx += tw + 6.0;
+                tx += 34.0;
             }
 
-            let body = RectF::new(pill.x + 16.0, pill.y + 44.0, pill.w - 32.0, pill.h - 58.0);
+            // Right header controls: Launchpad, Keep Awake, Settings + Apple filled battery capsule
+            let mut rx = pill.right() - hdr_pad_x;
+            if has_battery {
+                let bat_w = 33.0;
+                let bat_h = 16.0;
+                rx -= bat_w;
+                c.draw_apple_battery_capsule(
+                    RectF::new(rx, hdr_y + (28.0 - bat_h) * 0.5, bat_w, bat_h),
+                    battery_pct,
+                    battery_charging,
+                );
+                rx -= 10.0;
+            }
+            for (icon, active_tint, action) in [
+                ("gear", None, AppAction::OpenSettings),
+                (
+                    "lightning",
+                    if st.keep_awake {
+                        Some(Color::rgb_u8(255, 159, 10, 1.0))
+                    } else {
+                        None
+                    },
+                    AppAction::ToggleKeepAwake,
+                ),
+                ("grid-four", None, AppAction::ToggleLaunchpad),
+            ] {
+                rx -= 26.0;
+                let br = RectF::new(rx, hdr_y + 1.0, 26.0, 26.0);
+                let hov = hover_pos.is_some_and(|(hx, hy)| br.contains(hx, hy));
+                if hov {
+                    c.fill_rounded_rect(br, 13.0, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                }
+                let col = active_tint.unwrap_or_else(|| {
+                    if hov {
+                        white
+                    } else {
+                        Color::rgba(1.0, 1.0, 1.0, 0.72)
+                    }
+                });
+                let weight = if active_tint.is_some() {
+                    PhosphorWeight::Fill
+                } else {
+                    PhosphorWeight::Regular
+                };
+                c.draw_phosphor_icon(icon, br.inset(5.5, 5.5), col, weight);
+                hits.push(Hit { rect: br, action });
+                rx -= 6.0;
+            }
+
+            let body = RectF::new(pill.x + hdr_pad_x, pill.y + 42.0, pill.w - hdr_pad_x * 2.0, pill.h - 54.0);
             match active_tab.as_str() {
-                "media" => {}
-                "focus" => {
-                    let mins = self.timer_remaining_sec / 60;
-                    let secs = self.timer_remaining_sec % 60;
-                    let prog = if self.timer_total_sec > 0 {
-                        self.timer_remaining_sec as f32 / self.timer_total_sec as f32
+                "media" => {
+                    // Left column: Atoll 88x88 cover + ambient glow + thick progress slider + pure-white controls
+                    let lyr_w = 190.0;
+                    let col_gap = 18.0;
+                    let player_w = (body.w - lyr_w - col_gap * 2.0 - 1.0).max(240.0);
+                    let div_x = body.x + player_w + col_gap;
+
+                    let art_slot = RectF::new(body.x, body.cy() - 44.0, 88.0, 88.0);
+                    if st.media.playing {
+                        c.fill_radial_glow(art_slot.cx(), art_slot.cy(), 58.0, media_accent.with_alpha(0.32));
+                    }
+                    let art_sz = if st.media.playing { 88.0 } else { 76.0 };
+                    let art = RectF::new(
+                        art_slot.cx() - art_sz * 0.5,
+                        art_slot.cy() - art_sz * 0.5,
+                        art_sz,
+                        art_sz,
+                    );
+                    if let Some(ref bmp) = sharp_cover {
+                        c.fill_rounded_bitmap_cover(art, 13.0, bmp);
+                        if !st.media.playing {
+                            c.fill_rounded_rect(art, 13.0, Color::rgba(0.0, 0.0, 0.0, 0.34));
+                        }
+                    } else {
+                        c.fill_gradient_rounded_rect(
+                            art,
+                            13.0,
+                            Color::rgb_u8(42, 48, 62, 1.0),
+                            Color::rgb_u8(18, 22, 32, 1.0),
+                        );
+                        c.fill_circle(art.cx(), art.cy(), 14.0, media_accent.with_alpha(0.38));
+                    }
+                    // Protruding bottom-right source app badge (Atoll signature detail)
+                    let badge = RectF::new(art_slot.right() - 16.0, art_slot.bottom() - 16.0, 22.0, 22.0);
+                    c.fill_gradient_rounded_rect(
+                        badge,
+                        6.0,
+                        Color::rgb_u8(242, 244, 248, 0.96),
+                        Color::rgb_u8(208, 214, 224, 0.96),
+                    );
+                    c.stroke_rounded_rect(badge, 6.0, Color::rgba(1.0, 1.0, 1.0, 0.25), 0.7);
+                    c.draw_phosphor_icon(
+                        "music-notes",
+                        badge.inset(4.5, 4.5),
+                        Color::rgb_u8(18, 18, 22, 0.92),
+                        PhosphorWeight::Fill,
+                    );
+
+                    // Song title, album-tinted artist, thick slider, pure white frameless controls
+                    let meta_x = art_slot.right() + 16.0;
+                    let meta_w = (body.x + player_w - meta_x).max(120.0);
+                    let title = if st.media.title.is_empty() {
+                        "未在播放"
+                    } else {
+                        &st.media.title
+                    };
+                    let artist = if st.media.artist.is_empty() {
+                        st.media.app_name.as_str()
+                    } else {
+                        &st.media.artist
+                    };
+                    c.draw_text_ex(
+                        title,
+                        RectF::new(meta_x, art_slot.y - 2.0, meta_w, 22.0),
+                        15.5,
+                        TextWeight::Bold,
+                        white,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+                    c.draw_text_ex(
+                        artist,
+                        RectF::new(meta_x, art_slot.y + 20.0, meta_w, 18.0),
+                        12.5,
+                        TextWeight::Medium,
+                        media_accent,
+                        TextAlign::Left,
+                        false,
+                        true,
+                    );
+
+                    // Atoll thick progress capsule (7px resting -> 11px on hover)
+                    let slider_band = RectF::new(meta_x, art_slot.y + 42.0, meta_w, 16.0);
+                    let slider_hov = hover_pos.is_some_and(|(hx, hy)| slider_band.contains(hx, hy));
+                    let bar_h = if slider_hov { 11.0 } else { 7.0 };
+                    let bar_r = bar_h * 0.5;
+                    let bar_rect = RectF::new(meta_x, slider_band.cy() - bar_r, meta_w, bar_h);
+                    let ratio = if st.media.dur_sec > 1.0 {
+                        (live_pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
                     } else {
                         0.0
                     };
-                    c.draw_text(
-                        &format!("{mins:02}:{secs:02}"),
-                        RectF::new(body.x + 6.0, body.y + 4.0, 110.0, 42.0),
-                        27.0,
-                        TextWeight::Bold,
-                        white,
-                        TextAlign::Center,
-                    );
+                    c.fill_rounded_rect(bar_rect, bar_r, Color::rgba(1.0, 1.0, 1.0, 0.17));
+                    if ratio > 0.005 {
+                        c.fill_rounded_rect(
+                            RectF::new(bar_rect.x, bar_rect.y, (bar_rect.w * ratio).max(bar_h).min(bar_rect.w), bar_h),
+                            bar_r,
+                            white,
+                        );
+                    }
+                    let fmt_ms = |secs: f64| -> String {
+                        let s = secs.max(0.0).floor() as u64;
+                        format!("{}:{:02}", s / 60, s % 60)
+                    };
+                    let ts_y = slider_band.bottom() + 1.0;
+                    c.draw_text(&fmt_ms(live_pos_sec), RectF::new(meta_x, ts_y, 44.0, 14.0), 11.0, TextWeight::Medium, media_accent, TextAlign::Left);
+                    c.draw_text(&fmt_ms(st.media.dur_sec), RectF::new(meta_x + meta_w - 44.0, ts_y, 44.0, 14.0), 11.0, TextWeight::Medium, media_accent, TextAlign::Right);
 
-                    let progress = RectF::new(body.x + 12.0, body.y + 53.0, body.w - 24.0, 3.0);
-                    c.fill_rounded_rect(progress, 1.5, Color::rgba(1.0,1.0,1.0,0.16));
-                    c.fill_rounded_rect(RectF::new(progress.x, progress.y, progress.w * prog.clamp(0.0,1.0), progress.h), 1.5, theme.accent);
-                    let b1 = RectF::new(body.x + 126.0, body.y + 7.0, 90.0, 30.0);
-                    let b2 = RectF::new(body.x + 222.0, body.y + 7.0, 82.0, 30.0);
-                    let b3 = RectF::new(body.x + 310.0, body.y + 7.0, 82.0, 30.0);
-                    let dark_t = Theme::DARK;
-                    draw_pill_button(
-                        c,
-                        b1,
-                        if self.timer_running { "暂停" } else { "继续" },
-                        self.timer_running,
-                        hover_pos.is_some_and(|(x, y)| b1.contains(x, y)),
-                        &dark_t,
-                    );
-                    draw_pill_button(
-                        c,
-                        b2,
-                        "重置",
-                        false,
-                        hover_pos.is_some_and(|(x, y)| b2.contains(x, y)),
-                        &dark_t,
-                    );
-                    draw_pill_button(
-                        c,
-                        b3,
-                        "关闭",
-                        false,
-                        hover_pos.is_some_and(|(x, y)| b3.contains(x, y)),
-                        &dark_t,
-                    );
-                    hits.push(Hit { rect: b1, action: AppAction::IslandTimerToggle });
-                    hits.push(Hit { rect: b2, action: AppAction::IslandTimerReset(self.timer_total_sec.max(60)) });
-                    hits.push(Hit { rect: b3, action: AppAction::IslandTimerCancel });
-                    for (i, minutes) in [5u32, 10, 15, 25, 45].iter().enumerate() {
-                        let chip = RectF::new(body.x + 12.0 + i as f32 * 72.0, body.y + 68.0, 64.0, 27.0);
-                        draw_pill_button(c, chip, &format!("{minutes} 分"), self.timer_total_sec == *minutes * 60, hover_pos.is_some_and(|(x,y)| chip.contains(x,y)), &dark_t);
-                        hits.push(Hit { rect: chip, action: AppAction::IslandTimerReset(*minutes * 60) });
+                    // Pure-white frameless transport row (no solid white circle behind Play)
+                    let ctrl_cy = art_slot.bottom() + 12.0;
+                    let step = meta_w / 4.0;
+                    let prev_r = RectF::new(meta_x + step * 0.5 - 17.0, ctrl_cy - 17.0, 34.0, 34.0);
+                    let play_r = RectF::new(meta_x + step * 1.5 - 19.0, ctrl_cy - 19.0, 38.0, 38.0);
+                    let next_r = RectF::new(meta_x + step * 2.5 - 17.0, ctrl_cy - 17.0, 34.0, 34.0);
+                    let mute_r = RectF::new(meta_x + step * 3.5 - 17.0, ctrl_cy - 17.0, 34.0, 34.0);
+
+                    for (r, kind, action) in [
+                        (prev_r, "prev", AppAction::MediaControl("prev")),
+                        (
+                            play_r,
+                            if st.media.playing { "pause" } else { "play" },
+                            AppAction::MediaControl("toggle"),
+                        ),
+                        (next_r, "next", AppAction::MediaControl("next")),
+                        (
+                            mute_r,
+                            if master_muted { "muted" } else { "volume" },
+                            AppAction::ToggleMasterMute,
+                        ),
+                    ] {
+                        let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                        if hov {
+                            c.fill_rounded_rect(r, r.w * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                        }
+                        let icon_col = if kind == "muted" {
+                            media_accent
+                        } else {
+                            white
+                        };
+                        let icon_pad = if r.w > 36.0 { r.inset(1.0, 1.0) } else { r };
+                        c.draw_transport_icon(kind, icon_pad, icon_col);
+                        hits.push(Hit { rect: r, action });
                     }
 
-                    // Quick note display
-                    let note_r = RectF::new(body.x + 12.0, body.y + 101.0, body.w - 24.0, 38.0);
-                    c.fill_rounded_rect(note_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
-                    let note_txt = if cfg.island.note.is_empty() {
-                        "专注番茄钟 · 原生 GPU 计时"
-                    } else {
-                        &cfg.island.note
-                    };
-                    c.draw_text_ex(
-                        note_txt,
-                        note_r.inset(10.0, 8.0),
-                        12.0,
-                        TextWeight::Normal,
-                        muted,
-                        TextAlign::Left,
-                        true,
-                        false,
+                    // Hairline vertical divider
+                    c.draw_line(
+                        div_x,
+                        body.y + 10.0,
+                        div_x,
+                        body.bottom() - 10.0,
+                        Color::rgba(1.0, 1.0, 1.0, 0.10),
+                        1.0,
                     );
+
+                    // Right column: Synced Karaoke Lyrics (clean, zero instructional labels)
+                    let lx = div_x + col_gap;
+                    let lyric_rect = RectF::new(lx, body.y + 22.0, lyr_w, 46.0);
+                    let live_lyric_pos = (live_pos_sec + st.media.lyric_offset_sec).max(0.0);
+                    let sung_dim = Color::rgba(1.0, 1.0, 1.0, 0.34);
+                    if !st.media.lyric_words.is_empty() {
+                        let word_slices: Vec<(&str, f64, f64)> = st
+                            .media
+                            .lyric_words
+                            .iter()
+                            .map(|w| (w.text.as_str(), w.start_sec, w.dur_sec))
+                            .collect();
+                        c.draw_serif_text_karaoke_words(
+                            &word_slices,
+                            live_lyric_pos,
+                            lyric_rect,
+                            16.5,
+                            TextWeight::Bold,
+                            sung_dim,
+                            white,
+                        );
+                    } else {
+                        let cur_lyric = if !st.media.lyric_cur.is_empty() {
+                            st.media.lyric_cur.as_str()
+                        } else if st.media.active {
+                            title
+                        } else {
+                            ""
+                        };
+                        if !cur_lyric.is_empty() {
+                            let live_prog = if st.media.lyric_cur.is_empty() {
+                                1.0
+                            } else if st.media.lyric_line_end > st.media.lyric_line_start {
+                                let span = (st.media.lyric_line_end - st.media.lyric_line_start).max(0.4);
+                                ((live_lyric_pos - st.media.lyric_line_start) / span).clamp(0.0, 1.0) as f32
+                            } else {
+                                st.media.lyric_progress
+                            };
+                            c.draw_serif_text_karaoke(
+                                cur_lyric,
+                                lyric_rect,
+                                16.5,
+                                TextWeight::Bold,
+                                sung_dim,
+                                white,
+                                live_prog,
+                            );
+                        }
+                    }
+                    if !st.media.lyric_next.is_empty() {
+                        c.draw_text_ex(
+                            &st.media.lyric_next,
+                            RectF::new(lx, lyric_rect.bottom() + 4.0, lyr_w, 20.0),
+                            11.5,
+                            TextWeight::Normal,
+                            Color::rgba(1.0, 1.0, 1.0, 0.44),
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                    }
+                    // Subtle offset nudge pills tucked cleanly at bottom-right
+                    let nud_minus = RectF::new(lx + lyr_w - 72.0, body.bottom() - 22.0, 34.0, 20.0);
+                    let nud_plus = RectF::new(lx + lyr_w - 34.0, body.bottom() - 22.0, 34.0, 20.0);
+                    for (r, lbl, delta) in [(nud_minus, "-0.5", -0.5), (nud_plus, "+0.5", 0.5)] {
+                        let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                        c.fill_rounded_rect(r, 6.0, Color::rgba(1.0, 1.0, 1.0, if hov { 0.15 } else { 0.06 }));
+                        c.draw_text(lbl, r, 10.5, TextWeight::Medium, if hov { white } else { Color::rgba(1.0, 1.0, 1.0, 0.52) }, TextAlign::Center);
+                        hits.push(Hit {
+                            rect: r,
+                            action: AppAction::LyricOffsetNudge(delta),
+                        });
+                    }
+                }
+                "focus" => {
+                    // Atoll Dual-Column Timer: Left active controls + countdown + progress, Right preset cards
+                    let amber = Color::rgb_u8(255, 159, 10, 1.0);
+                    let preset_w = 180.0;
+                    let col_gap = 18.0;
+                    let left_w = (body.w - preset_w - col_gap * 2.0 - 1.0).max(200.0);
+                    let div_x = body.x + left_w + col_gap;
+
+                    let mins = self.timer_remaining_sec / 60;
+                    let secs = self.timer_remaining_sec % 60;
+                    let prog = if self.timer_total_sec > 0 {
+                        (self.timer_remaining_sec as f32 / self.timer_total_sec as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+
+                    let btn_y = body.y + 24.0;
+                    let b_toggle = RectF::new(body.x, btn_y, 42.0, 42.0);
+                    let b_cancel = RectF::new(b_toggle.right() + 10.0, btn_y, 42.0, 42.0);
+                    let t_hov = hover_pos.is_some_and(|(x, y)| b_toggle.contains(x, y));
+                    let c_hov = hover_pos.is_some_and(|(x, y)| b_cancel.contains(x, y));
+                    c.fill_circle(b_toggle.cx(), b_toggle.cy(), 21.0, Color::rgb_u8(255, 159, 10, if t_hov { 0.36 } else { 0.26 }));
+                    c.fill_circle(b_cancel.cx(), b_cancel.cy(), 21.0, Color::rgba(1.0, 1.0, 1.0, if c_hov { 0.24 } else { 0.14 }));
+                    c.draw_phosphor_icon(
+                        if self.timer_running { "pause" } else { "play" },
+                        b_toggle.inset(12.0, 12.0),
+                        amber,
+                        PhosphorWeight::Fill,
+                    );
+                    c.draw_phosphor_icon("x", b_cancel.inset(13.0, 13.0), white, PhosphorWeight::Regular);
+                    hits.push(Hit { rect: b_toggle, action: AppAction::IslandTimerToggle });
+                    hits.push(Hit { rect: b_cancel, action: AppAction::IslandTimerCancel });
+
+                    c.draw_text(
+                        if self.timer_running { "专注计时中" } else { "已暂停" },
+                        RectF::new(b_cancel.right() + 12.0, btn_y - 2.0, body.x + left_w - (b_cancel.right() + 12.0), 16.0),
+                        11.5,
+                        TextWeight::Medium,
+                        Color::rgba(1.0, 1.0, 1.0, 0.54),
+                        TextAlign::Right,
+                    );
+                    c.draw_text(
+                        &format!("{mins:02}:{secs:02}"),
+                        RectF::new(b_cancel.right() + 12.0, btn_y + 12.0, body.x + left_w - (b_cancel.right() + 12.0), 34.0),
+                        32.0,
+                        TextWeight::Bold,
+                        amber,
+                        TextAlign::Right,
+                    );
+
+                    let bar = RectF::new(body.x, body.y + 84.0, left_w, 5.0);
+                    c.fill_rounded_rect(bar, 2.5, Color::rgba(1.0, 1.0, 1.0, 0.14));
+                    if prog > 0.005 {
+                        c.fill_rounded_rect(RectF::new(bar.x, bar.y, (bar.w * prog).max(5.0), bar.h), 2.5, amber);
+                    }
+
+                    if !cfg.island.note.is_empty() {
+                        let note_r = RectF::new(body.x, body.bottom() - 28.0, left_w, 26.0);
+                        c.fill_rounded_rect(note_r, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.06));
+                        c.draw_text_ex(&cfg.island.note, note_r.inset(10.0, 0.0), 11.0, TextWeight::Normal, muted, TextAlign::Left, false, true);
+                    }
+
+                    // Hairline vertical divider
+                    c.draw_line(
+                        div_x,
+                        body.y + 6.0,
+                        div_x,
+                        body.bottom() - 6.0,
+                        Color::rgba(1.0, 1.0, 1.0, 0.12),
+                        1.0,
+                    );
+
+                    // Right column: preset cards
+                    let px = div_x + col_gap;
+                    let presets = [
+                        (5u32, "短暂休息", Color::rgb_u8(90, 169, 255, 1.0)),
+                        (10u32, "泡茶计时", Color::rgb_u8(48, 209, 88, 1.0)),
+                        (25u32, "番茄专注", amber),
+                        (45u32, "深度工作", Color::rgb_u8(191, 90, 242, 1.0)),
+                    ];
+                    let card_h = 28.0;
+                    let gap_y = 6.0;
+                    let total_h = presets.len() as f32 * card_h + (presets.len() - 1) as f32 * gap_y;
+                    let mut py = body.cy() - total_h * 0.5;
+                    for (minutes, label, dot_col) in presets {
+                        let card = RectF::new(px, py, preset_w, card_h);
+                        let active = self.timer_total_sec == minutes * 60;
+                        let hov = hover_pos.is_some_and(|(x, y)| card.contains(x, y));
+                        let bg = if active {
+                            Color::rgba(1.0, 1.0, 1.0, 0.14)
+                        } else if hov {
+                            Color::rgba(1.0, 1.0, 1.0, 0.10)
+                        } else {
+                            Color::rgba(1.0, 1.0, 1.0, 0.06)
+                        };
+                        c.fill_rounded_rect(card, 9.0, bg);
+                        if active {
+                            c.stroke_rounded_rect(card, 9.0, Color::rgba(1.0, 1.0, 1.0, 0.16), 0.9);
+                        }
+                        c.fill_circle(card.x + 12.0, card.cy(), 3.6, dot_col);
+                        c.draw_text(label, RectF::new(card.x + 22.0, card.y, 108.0, card.h), 11.5, TextWeight::Medium, white, TextAlign::Left);
+                        c.draw_text(&format!("{minutes}m"), RectF::new(card.right() - 46.0, card.y, 36.0, card.h), 11.5, TextWeight::SemiBold, muted, TextAlign::Right);
+                        hits.push(Hit { rect: card, action: AppAction::IslandTimerReset(minutes * 60) });
+                        py += card_h + gap_y;
+                    }
                 }
                 "shelf" => {
                     let phone_hint = self
@@ -1929,13 +2617,13 @@ impl DynamicIslandView {
                     // Quick actions 3x3 grid
                     let actions_grid: &[(&str, bool, AppAction)] = &[
                         ("启动台", false, AppAction::ToggleLaunchpad),
-                        ("台前调度", false, AppAction::ToggleStageWall),
-                        ("屏幕取色", false, AppAction::StartColorPicker),
+                        ("偏好设置", false, AppAction::OpenSettings),
                         ("屏幕常亮", st.keep_awake, AppAction::ToggleKeepAwake),
                         ("护眼夜览", st.night_shift, AppAction::ToggleNightShift),
                         ("勿扰模式", st.dnd, AppAction::ToggleDnd),
                         ("桌面图标", st.desktop_icons_visible, AppAction::ToggleDesktopIcons),
                         ("切换深浅", st.dark_mode, AppAction::ToggleDarkMode),
+                        ("添加组件", false, AppAction::OpenWidgetGallery),
                         ("锁定屏幕", false, AppAction::PowerAction("lock")),
                     ];
                     let cols = 3;
@@ -1965,6 +2653,7 @@ impl DynamicIslandView {
 
         self.hits = hits;
         self.tab_hits = tab_hits;
+        self.launchpad_ui_hits = lp_ui_hits;
         self.dirty = false;
     }
 }

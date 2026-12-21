@@ -231,6 +231,22 @@ impl Default for TrayConfig {
     }
 }
 
+fn default_lp_columns() -> u8 {
+    7
+}
+
+fn default_lp_rows() -> u8 {
+    5
+}
+
+fn default_lp_icon_size() -> f32 {
+    50.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LaunchpadConfig {
@@ -240,6 +256,18 @@ pub struct LaunchpadConfig {
     pub pinned: Vec<String>,
     #[serde(default)]
     pub recent: Vec<String>,
+    #[serde(default = "default_lp_columns")]
+    pub columns: u8,
+    #[serde(default = "default_lp_rows")]
+    pub rows: u8,
+    #[serde(default = "default_lp_icon_size")]
+    pub icon_size: f32,
+    #[serde(default)]
+    pub custom_order: Vec<String>,
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    #[serde(default = "default_true")]
+    pub sync_mydockfinder: bool,
 }
 
 impl Default for LaunchpadConfig {
@@ -250,6 +278,12 @@ impl Default for LaunchpadConfig {
             hide_app_names: false,
             pinned: Vec::new(),
             recent: Vec::new(),
+            columns: default_lp_columns(),
+            rows: default_lp_rows(),
+            icon_size: default_lp_icon_size(),
+            custom_order: Vec::new(),
+            hidden: Vec::new(),
+            sync_mydockfinder: true,
         }
     }
 }
@@ -300,6 +334,10 @@ impl Default for CalendarConfig {
 pub struct OsdConfig {
     pub enabled: bool,
     pub replace_native: bool,
+    #[serde(default = "default_true")]
+    pub suppress_mydockfinder_osd: bool,
+    #[serde(default)]
+    pub mydockfinder_prev_mediatype: Option<String>,
     pub volume_step: u8,
     pub sound_feedback: bool,
 }
@@ -309,6 +347,8 @@ impl Default for OsdConfig {
         Self {
             enabled: true,
             replace_native: true,
+            suppress_mydockfinder_osd: true,
+            mydockfinder_prev_mediatype: None,
             volume_step: 2,
             sound_feedback: false,
         }
@@ -503,6 +543,8 @@ pub struct IslandConfig {
     pub placement: String, // split | below | notch
     pub media_compact_width_percent: f32,
     pub takeover_osd: bool,
+    #[serde(default)]
+    pub show_shadow: bool,
     pub collapse_when_all_off: bool,
     pub notif_badge: bool,
     pub note: String,
@@ -519,6 +561,7 @@ impl Default for IslandConfig {
             placement: "split".into(),
             media_compact_width_percent: 10.0,
             takeover_osd: true,
+            show_shadow: false,
             collapse_when_all_off: true,
             notif_badge: true,
             note: String::new(),

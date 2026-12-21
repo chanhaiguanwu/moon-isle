@@ -1,5 +1,7 @@
 use crate::util::to_wide;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -23,7 +25,12 @@ impl OwnTrayIcon {
             ..Default::default()
         };
         unsafe {
-            if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
+            let embedded = GetModuleHandleW(None)
+                .ok()
+                .and_then(|hmod| LoadIconW(Some(hmod.into()), PCWSTR(1 as *const u16)).ok());
+            if let Some(icon) = embedded {
+                nid.hIcon = icon;
+            } else if let Ok(icon) = LoadIconW(None, IDI_APPLICATION) {
                 nid.hIcon = icon;
             }
         }

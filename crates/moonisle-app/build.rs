@@ -22,6 +22,13 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
+fn find_windres_exe() -> Option<PathBuf> {
+    if Command::new("windres.exe").arg("--version").output().is_ok() {
+        return Some(PathBuf::from("windres.exe"));
+    }
+    None
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/macdesk.ico");
     println!("cargo:rerun-if-changed=build.rs");
@@ -40,17 +47,24 @@ fn main() {
         return;
     }
 
-    let Some(rc_exe) = find_rc_exe() else {
+    let rc_exe = find_rc_exe();
+    let windres_exe = if rc_exe.is_none() {
+        find_windres_exe()
+    } else {
+        None
+    };
+    if rc_exe.is_none() && windres_exe.is_none() {
         println!(
-            "cargo:warning=moonisle: rc.exe not found (Windows SDK missing?), exe will be built without icon/version resource"
+            "cargo:warning=moonisle: neither rc.exe nor windres.exe found, exe will be built without icon/version resource"
         );
         return;
-    };
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap_or_default());
     let local_ico = out_dir.join("macdesk.ico");
     let rc_file = out_dir.join("macdesk_icon.rc");
     let res_file = out_dir.join("macdesk_icon.res");
+    let obj_file = out_dir.join("macdesk_icon.o");
 
     if fs::copy(&ico_path, &local_ico).is_err() {
         return;
@@ -77,11 +91,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "ProductName", "MacDesk"
-      VALUE "FileDescription", "MacDesk Native Desktop Shell (Pure Rust 180Hz)"
+      VALUE "ProductName", "MoonIsle"
+      VALUE "FileDescription", "MoonIsle Native Dynamic Island"
       VALUE "FileVersion", "{ver}"
       VALUE "ProductVersion", "{ver}"
-      VALUE "CompanyName", "ibi6"
+      VALUE "CompanyName", "MoonIsle"
     END
   END
   BLOCK "VarFileInfo"
@@ -95,15 +109,28 @@ END
     if fs::write(&rc_file, rc_src).is_err() {
         return;
     }
-    let status = Command::new(&rc_exe)
-        .current_dir(&out_dir)
-        .arg("/nologo")
-        .arg("/fo")
-        .arg("macdesk_icon.res")
-        .arg("macdesk_icon.rc")
-        .status();
+    if let Some(rc) = rc_exe {
+        let status = Command::new(rc)
+            .current_dir(&out_dir)
+            .arg("/nologo")
+            .arg("/fo")
+            .arg("macdesk_icon.res")
+            .arg("macdesk_icon.rc")
+            .status();
 
-    if status.is_ok_and(|s| s.success()) && res_file.exists() {
-        println!("cargo:rustc-link-arg-bin=moonisle={}", res_file.display());
+        if status.is_ok_and(|s| s.success()) && res_file.exists() {
+            println!("cargo:rustc-link-arg-bin=moonisle={}", res_file.display());
+        }
+    } else if let Some(windres) = windres_exe {
+        let status = Command::new(windres)
+            .current_dir(&out_dir)
+            .args(["-O", "coff", "-F", "pe-x86-64", "-i", "macdesk_icon.rc", "-o", "macdesk_icon.o"])
+            .status();
+
+        if status.is_ok_and(|s| s.success()) && obj_file.exists() {
+            println!("cargo:rustc-link-arg-bin=moonisle={}", obj_file.display());
+        } else {
+            println!("cargo:warning=moonisle: windres failed to compile icon resource");
+        }
     }
 }

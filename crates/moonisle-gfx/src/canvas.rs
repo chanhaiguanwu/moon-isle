@@ -241,6 +241,144 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Exact Atoll `NotchShape.swift` contour: flush top edge with outward-flaring
+    /// concave upper ears and smooth rounded lower corners.
+    pub fn notch_geometry(
+        &self,
+        rect: RectF,
+        top_r: f32,
+        bottom_r: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return None;
+        }
+        let t = top_r.max(0.0).min(rect.w * 0.25).min(rect.h * 0.5);
+        let b = bottom_r
+            .max(0.0)
+            .min((rect.w - 2.0 * t) * 0.5)
+            .min(rect.h - t);
+        let pt = |x: f32, y: f32| Vector2 { X: x, Y: y };
+        // Exact degree elevation from quadratic Bezier (p0, q, p2) to cubic Bezier.
+        let quad = |p0: (f32, f32), q: (f32, f32), p2: (f32, f32)| -> D2D1_BEZIER_SEGMENT {
+            D2D1_BEZIER_SEGMENT {
+                point1: pt(p0.0 + (2.0 / 3.0) * (q.0 - p0.0), p0.1 + (2.0 / 3.0) * (q.1 - p0.1)),
+                point2: pt(p2.0 + (2.0 / 3.0) * (q.0 - p2.0), p2.1 + (2.0 / 3.0) * (q.1 - p2.1)),
+                point3: pt(p2.0, p2.1),
+            }
+        };
+        let (l, top, rr, bb) = (rect.x, rect.y, rect.right(), rect.bottom());
+        unsafe {
+            let geo = self.gpu.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = geo.Open().ok()?;
+            sink.BeginFigure(pt(l, top), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&quad((l, top), (l + t, top), (l + t, top + t)));
+            sink.AddLine(pt(l + t, bb - b));
+            sink.AddBezier(&quad((l + t, bb - b), (l + t, bb), (l + t + b, bb)));
+            sink.AddLine(pt(rr - t - b, bb));
+            sink.AddBezier(&quad((rr - t - b, bb), (rr - t, bb), (rr - t, bb - b)));
+            sink.AddLine(pt(rr - t, top + t));
+            sink.AddBezier(&quad((rr - t, top + t), (rr - t, top), (rr, top)));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(geo.into())
+        }
+    }
+
+    pub fn fill_notch_shape(&self, rect: RectF, top_r: f32, bottom_r: f32, color: Color) {
+        self.set_solid(color);
+        unsafe {
+            match self.notch_geometry(rect, top_r, bottom_r) {
+                Some(geo) => self.ctx.FillGeometry(&geo, self.solid_brush, None),
+                None => self.ctx.FillRectangle(&rect.to_d2d(), self.solid_brush),
+            }
+        }
+    }
+
+    pub fn stroke_notch_shape(
+        &self,
+        rect: RectF,
+        top_r: f32,
+        bottom_r: f32,
+        color: Color,
+        stroke_w: f32,
+    ) {
+        self.set_solid(color);
+        unsafe {
+            match self.notch_geometry(rect, top_r, bottom_r) {
+                Some(geo) => self.ctx.DrawGeometry(&geo, self.solid_brush, stroke_w, None),
+                None => self
+                    .ctx
+                    .DrawRectangle(&rect.to_d2d(), self.solid_brush, stroke_w, None),
+            }
+        }
+    }
+
+    /// Soft concentric radial glow (cos^2 alpha falloff) for album-art ambient lighting on pure black.
+    pub fn fill_radial_glow(&self, cx: f32, cy: f32, radius: f32, color: Color) {
+        if radius <= 1.0 || color.a <= 0.001 {
+            return;
+        }
+        const LAYERS: usize = 7;
+        for i in (0..LAYERS).rev() {
+            let t = (i + 1) as f32 / LAYERS as f32;
+            let falloff = (t * std::f32::consts::FRAC_PI_2).cos();
+            let alpha = color.a * (falloff * falloff) * 0.42;
+            if alpha > 0.002 {
+                self.fill_circle(cx, cy, radius * t, color.with_alpha(alpha));
+            }
+        }
+    }
+
+    /// Atoll / macOS filled battery capsule: translucent body, proportional charge fill,
+    /// centered bold dark percentage (+ mini bolt when charging), and detached terminal cap.
+    pub fn draw_apple_battery_capsule(&self, rect: RectF, pct: u8, charging: bool) {
+        if rect.w <= 8.0 || rect.h <= 6.0 {
+            return;
+        }
+        let bw = (rect.w - 3.5).max(16.0);
+        let bh = rect.h;
+        let body = RectF::new(rect.x, rect.y, bw, bh);
+        let body_r = bh * 0.34;
+        self.fill_rounded_rect(body, body_r, Color::rgba(1.0, 1.0, 1.0, 0.42));
+
+        let inset = 1.5;
+        let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let max_fill_w = (bw - inset * 2.0).max(0.0);
+            let fw = (max_fill_w * frac).max(2.0).min(max_fill_w);
+            let fill_color = if charging || pct == 100 {
+                Color::rgb_u8(48, 209, 88, 1.0)
+            } else if pct <= 20 {
+                Color::rgb_u8(255, 69, 58, 1.0)
+            } else {
+                Color::rgba(1.0, 1.0, 1.0, 0.96)
+            };
+            self.fill_rounded_rect(
+                RectF::new(body.x + inset, body.y + inset, fw, (bh - inset * 2.0).max(2.0)),
+                (body_r - inset * 0.5).max(1.5),
+                fill_color,
+            );
+        }
+
+        let ink = Color::rgba(0.0, 0.0, 0.0, 0.84);
+        let label = format!("{pct}");
+        if charging {
+            let txt_r = RectF::new(body.x, body.y, bw - 6.0, bh);
+            self.draw_text(&label, txt_r, (bh * 0.62).max(8.5), TextWeight::Bold, ink, TextAlign::Center);
+            let bx = body.right() - 6.8;
+            let cy = body.cy();
+            self.fill_triangle((bx + 1.0, cy - 3.6), (bx - 1.6, cy + 0.5), (bx + 0.5, cy + 0.5), ink);
+            self.fill_triangle((bx - 0.5, cy - 0.5), (bx + 1.6, cy - 0.5), (bx - 1.0, cy + 3.6), ink);
+        } else {
+            self.draw_text(&label, body, (bh * 0.62).max(8.5), TextWeight::Bold, ink, TextAlign::Center);
+        }
+
+        // Detached right battery terminal cap
+        let cap_h = bh * 0.38;
+        let cap = RectF::new(body.right() + 1.5, body.cy() - cap_h * 0.5, 2.0, cap_h);
+        self.fill_rounded_rect(cap, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.45));
+    }
+
     pub fn fill_rounded_rect(&self, rect: RectF, radius: f32, color: Color) {
         self.set_solid(color);
         unsafe {
@@ -1317,6 +1455,316 @@ impl<'a> GlassCanvas<'a> {
                 None,
             );
         }
+    }
+
+    /// Draws a GPU-cached `ID2D1Bitmap1` rotated around its center (for macOS Launchpad edit jiggle).
+    pub fn draw_bitmap_rotated(&self, bmp: &ID2D1Bitmap1, dst: RectF, opacity: f32, angle_deg: f32) {
+        if angle_deg.abs() < 0.05 {
+            self.draw_bitmap(bmp, dst, opacity);
+            return;
+        }
+        unsafe {
+            let mut prev = Matrix3x2::identity();
+            self.ctx.GetTransform(&mut prev);
+            let rad = angle_deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            let cx = dst.cx();
+            let cy = dst.cy();
+            let rot = Matrix3x2 {
+                M11: c,
+                M12: s,
+                M21: -s,
+                M22: c,
+                M31: cx - c * cx + s * cy,
+                M32: cy - s * cx - c * cy,
+            };
+            self.ctx.SetTransform(&rot);
+            self.draw_bitmap(bmp, dst, opacity);
+            self.ctx.SetTransform(&prev);
+        }
+    }
+
+    /// Apple SF Symbols-accurate dynamic volume icon (`speaker.wave.{1,2,3}.fill` / `speaker.slash.fill`).
+    /// Draws a single seamless continuous speaker silhouette + 3-tier dynamic arcs + cutout mute slash.
+    pub fn draw_apple_volume_icon(
+        &self,
+        r: RectF,
+        pct: u8,
+        muted: bool,
+        color: Color,
+        pulse: f32,
+    ) {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let scale = (r.w.min(r.h) / 24.0).max(0.01);
+        let cx = r.cx();
+        let cy = r.cy();
+        let pt = |x: f32, y: f32| Vector2 {
+            X: cx + x * scale,
+            Y: cy + y * scale,
+        };
+        let round_style = unsafe {
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            ID2D1Factory::CreateStrokeStyle(&self.gpu.d2d_factory, &style_props, None).ok()
+        };
+
+        // Seamless Apple SF speaker silhouette (rounded rectangular rear + smooth flared cone).
+        let body_color = if muted {
+            color.with_alpha(color.a * 0.72)
+        } else {
+            color
+        };
+        unsafe {
+            if let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(pt(-9.6, -2.0), D2D1_FIGURE_BEGIN_FILLED);
+                    // Top-left rounded shoulder
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(-9.6, -3.25),
+                        point2: pt(-8.9, -3.7),
+                        point3: pt(-7.7, -3.7),
+                    });
+                    // Flat top of rear cabinet into flared cone
+                    sink.AddLine(pt(-5.6, -3.7));
+                    sink.AddLine(pt(-1.2, -7.35));
+                    // Rounded top-right horn crest
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(-0.35, -8.05),
+                        point2: pt(0.55, -7.6),
+                        point3: pt(0.55, -6.45),
+                    });
+                    // Front vertical face of horn
+                    sink.AddLine(pt(0.55, 6.45));
+                    // Rounded bottom-right horn crest
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(0.55, 7.6),
+                        point2: pt(-0.35, 8.05),
+                        point3: pt(-1.2, 7.35),
+                    });
+                    sink.AddLine(pt(-5.6, 3.7));
+                    sink.AddLine(pt(-7.7, 3.7));
+                    // Bottom-left rounded shoulder
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(-8.9, 3.7),
+                        point2: pt(-9.6, 3.25),
+                        point3: pt(-9.6, 2.0),
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    if sink.Close().is_ok() {
+                        self.set_solid(body_color);
+                        self.ctx.FillGeometry(&geo, self.solid_brush, None);
+                    }
+                }
+            }
+        }
+
+        let active_tiers: usize = if muted || pct == 0 {
+            0
+        } else if pct <= 33 {
+            1
+        } else if pct <= 66 {
+            2
+        } else {
+            3
+        };
+
+        // Three concentric Apple SF sound waves with subtle pulse expansion
+        let wave_sw = 1.75 * scale;
+        let origin_x = cx + 0.7 * scale;
+        let origin_y = cy;
+        let tiers = [
+            (3.45_f32, 34.0_f32),
+            (6.15_f32, 41.0_f32),
+            (8.85_f32, 45.0_f32),
+        ];
+        for (idx, (base_rad, half_deg)) in tiers.iter().enumerate() {
+            let lit = idx < active_tiers;
+            let rad = (base_rad + if lit { pulse * 0.75 * (idx as f32 * 0.35 + 0.65) } else { 0.0 }) * scale;
+            let half = half_deg.to_radians();
+            let sx = origin_x + rad * (-half).cos();
+            let sy = origin_y + rad * (-half).sin();
+            let ex = origin_x + rad * half.cos();
+            let ey = origin_y + rad * half.sin();
+            let arc_col = if lit {
+                color
+            } else if muted {
+                color.with_alpha(color.a * 0.14)
+            } else {
+                color.with_alpha(color.a * 0.22)
+            };
+            unsafe {
+                if let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() {
+                    if let Ok(sink) = geo.Open() {
+                        sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: Vector2 { X: ex, Y: ey },
+                            size: D2D_SIZE_F { width: rad, height: rad },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        });
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_ok() {
+                            self.set_solid(arc_col);
+                            self.ctx.DrawGeometry(&geo, self.solid_brush, wave_sw, round_style.as_ref());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Apple `speaker.slash.fill` signature dual-stroke diagonal slash with black cutout gap
+        if muted {
+            unsafe {
+                self.set_solid(Color::rgba(0.0, 0.0, 0.0, 1.0));
+                self.ctx.DrawLine(
+                    pt(-8.2, -8.2),
+                    pt(8.6, 8.6),
+                    self.solid_brush,
+                    3.6 * scale,
+                    round_style.as_ref(),
+                );
+                self.set_solid(color);
+                self.ctx.DrawLine(
+                    pt(-7.8, -7.8),
+                    pt(8.2, 8.2),
+                    self.solid_brush,
+                    1.9 * scale,
+                    round_style.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Apple SF Symbols-inspired dynamic brightness sun (`sun.min.fill` -> `sun.max.fill`).
+    /// Smoothly rotates and blooms ray length with brightness percentage.
+    pub fn draw_apple_brightness_icon(&self, r: RectF, pct_f: f32, color: Color) {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let t = (pct_f / 100.0).clamp(0.0, 1.0);
+        let scale = (r.w.min(r.h) / 24.0).max(0.01);
+        let cx = r.cx();
+        let cy = r.cy();
+        let round_style = unsafe {
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            ID2D1Factory::CreateStrokeStyle(&self.gpu.d2d_factory, &style_props, None).ok()
+        };
+
+        // Core sun disc blooms subtly as brightness rises
+        let core_r = (3.7 + t * 0.85) * scale;
+        self.fill_circle(cx, cy, core_r, color);
+
+        // 8 crisp rounded rays rotating smoothly with brightness level
+        let base_rot = t * std::f32::consts::FRAC_PI_2;
+        let inner_r = (6.1 + t * 0.45) * scale;
+        let outer_r = (7.4 + t * 2.55) * scale;
+        let ray_sw = (1.55 + t * 0.35) * scale;
+        self.set_solid(color);
+        for i in 0..8 {
+            let ang = base_rot + (i as f32) * std::f32::consts::FRAC_PI_4;
+            let (s, c) = ang.sin_cos();
+            unsafe {
+                self.ctx.DrawLine(
+                    Vector2 {
+                        X: cx + inner_r * c,
+                        Y: cy + inner_r * s,
+                    },
+                    Vector2 {
+                        X: cx + outer_r * c,
+                        Y: cy + outer_r * s,
+                    },
+                    self.solid_brush,
+                    ray_sw,
+                    round_style.as_ref(),
+                );
+            }
+        }
+    }
+
+    /// Authentic Apple Dynamic Island Timer live gauge:
+    /// Amber-orange (`#FF9F0A`) smooth radial countdown progress ring, subtle dial ticks,
+    /// and a live sweeping hand inside the gauge.
+    pub fn draw_apple_timer_ring(
+        &self,
+        r: RectF,
+        remain_0_1: f32,
+        running: bool,
+        tick_angle_rad: f32,
+    ) {
+        if r.w <= 0.0 || r.h <= 0.0 {
+            return;
+        }
+        let cx = r.cx();
+        let cy = r.cy();
+        let scale = (r.w.min(r.h) / 28.0).max(0.01);
+        let orange = if running {
+            Color::rgb_u8(255, 159, 10, 1.0)
+        } else {
+            Color::rgb_u8(255, 159, 10, 0.56)
+        };
+        let track = Color::rgb_u8(255, 159, 10, if running { 0.22 } else { 0.14 });
+        let outer_r = 11.2 * scale;
+        let ring_w = 2.65 * scale;
+
+        // Soft ambient halo behind active ring
+        if running {
+            self.stroke_circle(cx, cy, outer_r, Color::rgb_u8(255, 159, 10, 0.12), ring_w * 2.1);
+        }
+        // Main radial countdown progress ring
+        self.draw_arc_ring(cx, cy, outer_r, ring_w, remain_0_1, track, orange);
+
+        // Subtle 12-position micro dial ticks inside ring (Apple Watch / Dynamic Island Timer dial)
+        let tick_r = 7.4 * scale;
+        for i in 0..12 {
+            let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * (std::f32::consts::TAU / 12.0);
+            let major = i % 3 == 0;
+            let dot_r = (if major { 0.85 } else { 0.55 }) * scale;
+            let alpha = if major { 0.72 } else { 0.34 };
+            self.fill_circle(
+                cx + tick_r * a.cos(),
+                cy + tick_r * a.sin(),
+                dot_r,
+                orange.with_alpha(if running { alpha } else { alpha * 0.6 }),
+            );
+        }
+
+        // Dynamic sweeping hand pointing along remaining arc / elapsed tick
+        let round_style = unsafe {
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            ID2D1Factory::CreateStrokeStyle(&self.gpu.d2d_factory, &style_props, None).ok()
+        };
+        let hand_len = 5.4 * scale;
+        let hand_ang = -std::f32::consts::FRAC_PI_2 + tick_angle_rad;
+        unsafe {
+            self.set_solid(orange);
+            self.ctx.DrawLine(
+                Vector2 { X: cx, Y: cy },
+                Vector2 {
+                    X: cx + hand_len * hand_ang.cos(),
+                    Y: cy + hand_len * hand_ang.sin(),
+                },
+                self.solid_brush,
+                1.7 * scale,
+                round_style.as_ref(),
+            );
+        }
+        // Crisp center hub
+        self.fill_circle(cx, cy, 1.45 * scale, orange);
+        self.fill_circle(cx, cy, 0.6 * scale, Color::rgba(0.0, 0.0, 0.0, 0.85));
     }
 
     /// Draws a circular progress arc (for CPU/RAM/Battery/Pomodoro gauges).

@@ -63,6 +63,7 @@ pub struct MediaState {
     pub lyric_words: Vec<LyricWordSpan>,
     pub cover_url: String,
     pub cover_luma: f32,
+    pub cover_accent: [u8; 3],
 }
 
 #[derive(Debug, Clone, Default)]

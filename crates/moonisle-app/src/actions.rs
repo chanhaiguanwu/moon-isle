@@ -48,6 +48,17 @@ pub enum AppAction {
         bit: u32,
     },
 
+    // Settings / Preferences
+    OpenSettings,
+    ToggleOsdEnabled,
+    ToggleSuppressNativeOsd,
+    ToggleSuppressMdfOsd,
+    RestartMyDockFinder,
+    ToggleIslandShadow,
+    SetIslandPlacement(String),
+    SetThemeMode(String),
+    ToggleWidgetsEnabled,
+
     // Quick toggles
     ToggleDarkMode,
     ToggleNightShift,
@@ -58,6 +69,14 @@ pub enum AppAction {
     LaunchpadTogglePin(String),
     LaunchpadLaunch(String),
     LaunchpadAddFiles(Vec<String>),
+    LaunchpadPickAddFiles,
+    LaunchpadSetGrid { cols: u8, rows: u8 },
+    LaunchpadSetIconSize(f32),
+    LaunchpadToggleHideNames,
+    LaunchpadReorder { from_path: String, to_path: String },
+    LaunchpadHideOrRemove(String),
+    LaunchpadRestoreHidden,
+    LaunchpadSyncDockOrder,
     ToggleStageWall,
     StartColorPicker,
     PowerAction(&'static str),

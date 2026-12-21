@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
@@ -27,16 +28,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, CS_DBLCLKS, GWLP_USERDATA,
-    GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowThreadProcessId, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_USER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 const HTTRANSPARENT: isize = -1;
 
@@ -178,6 +179,9 @@ unsafe extern "system" fn wnd_proc(
                 WM_LBUTTONDOWN => {
                     let x = low_word_i16(lparam.0) as f32 / scale;
                     let y = high_word_i16(lparam.0) as f32 / scale;
+                    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (WS_EX_NOACTIVATE.0 as isize)) == 0 {
+                        let _ = SetFocus(Some(hwnd));
+                    }
                     push(WindowEvent::PointerDown {
                         x,
                         y,
@@ -246,10 +250,14 @@ unsafe extern "system" fn wnd_proc(
                     return LRESULT(0);
                 }
                 WM_KEYDOWN => {
-                    push(WindowEvent::KeyDown {
-                        vk: (wparam.0 & 0xFFFF) as u16,
-                    });
-                    return LRESULT(0);
+                    let vk = (wparam.0 & 0xFFFF) as u16;
+                    // Let IME process composition keys (VK_PROCESSKEY = 0xE5) through DefWindowProcW
+                    // so Chinese / CJK input methods commit characters cleanly via WM_CHAR.
+                    if vk == 0xE5 {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
+                    push(WindowEvent::KeyDown { vk });
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 WM_CHAR => {
                     if let Some(ch) = char::from_u32((wparam.0 & 0xFFFF) as u32) {
@@ -418,16 +426,39 @@ impl ComposedWindow {
         self.hwnd.0 as isize
     }
 
-    /// Temporarily allow this normally passive overlay to receive launchpad input.
-    pub fn activate_for_input(&mut self) {
-        if !self.no_activate { return; }
+    /// Reliably acquire Windows foreground & keyboard focus across the foreground-lock boundary.
+    pub fn focus_for_input(&mut self) {
         unsafe {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
+            if (style & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
+            }
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(cur_tid, fg_tid, true).as_bool()
+            } else {
+                false
+            };
+            let _ = BringWindowToTop(self.hwnd);
             let _ = SetForegroundWindow(self.hwnd);
             let _ = SetFocus(Some(self.hwnd));
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
         }
         self.no_activate = false;
+    }
+
+    /// Temporarily allow this normally passive overlay to receive launchpad input.
+    pub fn activate_for_input(&mut self) {
+        self.focus_for_input();
     }
 
     /// Restore the passive overlay style after the launchpad closes.

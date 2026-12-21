@@ -385,6 +385,7 @@ impl MediaMonitor {
                     lyric_words: Vec::new(),
                     cover_url: song.cover_url.clone(),
                     cover_luma: 0.35,
+                    cover_accent: [0, 0, 0],
                 }
             } else {
                 MediaState::default()
@@ -534,7 +535,7 @@ fn lyric_snapshot(
 /// Downloads an album cover URL into a temp file, decodes via Windows Shell into BGRA,
 /// computes perceptual luminance (0..1) for adaptive scrim darkening, and produces both
 /// a crisp cover bitmap and a softly blurred full-bleed backdrop bitmap.
-pub fn fetch_cover_pair(url: &str) -> Option<(IconBitmap, IconBitmap, f32)> {
+pub fn fetch_cover_pair(url: &str) -> Option<(IconBitmap, IconBitmap, f32, [u8; 3])> {
     let url = url.trim();
     if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
         return None;
@@ -574,8 +575,9 @@ pub fn fetch_cover_pair(url: &str) -> Option<(IconBitmap, IconBitmap, f32)> {
         }
         if let Some(sharp) = extract_wallpaper_thumb_bgra(&path.to_string_lossy(), 160, 160) {
             let luma = compute_bgra_luma(&sharp);
+            let accent = compute_bgra_accent(&sharp);
             let blurred = box_blur_bgra(&sharp, 7, 3);
-            return Some((sharp, blurred, luma));
+            return Some((sharp, blurred, luma, accent));
         }
     }
     None
@@ -599,6 +601,61 @@ fn compute_bgra_luma(bmp: &IconBitmap) -> f32 {
     } else {
         (sum / count as f64).clamp(0.0, 1.0) as f32
     }
+}
+
+/// Extracts a vivid album-art dominant RGB color with Atoll-style minimum brightness
+/// floor so text, timestamps, and halos remain crisp on pure `#000000` OLED black.
+fn compute_bgra_accent(bmp: &IconBitmap) -> [u8; 3] {
+    if bmp.pixels.is_empty() {
+        return [232, 100, 60];
+    }
+    let mut sum_r = 0.0f64;
+    let mut sum_g = 0.0f64;
+    let mut sum_b = 0.0f64;
+    let mut sum_w = 0.0f64;
+    for px in bmp.pixels.chunks_exact(4).step_by(4) {
+        let b = px[0] as f64 / 255.0;
+        let g = px[1] as f64 / 255.0;
+        let r = px[2] as f64 / 255.0;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        if max_c < 0.14 || (max_c > 0.96 && (max_c - min_c) < 0.08) {
+            continue;
+        }
+        let sat = if max_c > 0.0 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        let w = 0.15 + sat * sat * 2.5;
+        sum_r += r * w;
+        sum_g += g * w;
+        sum_b += b * w;
+        sum_w += w;
+    }
+    if sum_w <= 0.01 {
+        return [232, 100, 60];
+    }
+    let mut r = (sum_r / sum_w).clamp(0.0, 1.0);
+    let mut g = (sum_g / sum_w).clamp(0.0, 1.0);
+    let mut b = (sum_b / sum_w).clamp(0.0, 1.0);
+    let max_ch = r.max(g).max(b);
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let mut scale = 1.0f64;
+    if max_ch > 1e-4 && max_ch < 0.68 {
+        scale = scale.max(0.68 / max_ch);
+    }
+    if luma > 1e-4 && luma < 0.45 {
+        scale = scale.max(0.45 / luma);
+    }
+    r = (r * scale).clamp(0.0, 1.0);
+    g = (g * scale).clamp(0.0, 1.0);
+    b = (b * scale).clamp(0.0, 1.0);
+    [
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+    ]
 }
 
 fn box_blur_bgra(src: &IconBitmap, radius: usize, passes: usize) -> IconBitmap {
@@ -1100,6 +1157,7 @@ fn read_smtc_state(session: &GlobalSystemMediaTransportControlsSession) -> Media
         lyric_words: Vec::new(),
         cover_url: String::new(),
         cover_luma: 0.35,
+        cover_accent: [0, 0, 0],
     }
 }
 
@@ -1210,5 +1268,23 @@ mod tests {
         assert!((lines[0].words[1].start_sec - (17.872 + 0.175)).abs() < 1e-3);
         assert!((lines[0].words[1].dur_sec - 0.161).abs() < 1e-3);
         assert!((lines[0].words[2].start_sec - (17.872 + 0.336)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn extracts_bright_accent_from_dark_cover() {
+        // Dark terracotta red BGRA buffer (B=20, G=36, R=92)
+        let mut pixels = Vec::with_capacity(4 * 16);
+        for _ in 0..16 {
+            pixels.extend_from_slice(&[20, 36, 92, 255]);
+        }
+        let bmp = IconBitmap {
+            width: 4,
+            height: 4,
+            pixels,
+        };
+        let [r, g, b] = compute_bgra_accent(&bmp);
+        assert!(r > g && g >= b);
+        let max_ch = r.max(g).max(b);
+        assert!(max_ch >= 170, "expected brightened accent, got [{r},{g},{b}]");
     }
 }

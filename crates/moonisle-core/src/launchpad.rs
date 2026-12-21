@@ -28,12 +28,59 @@ fn initials(s: &str) -> String {
 
 pub fn order_apps<'a>(apps: &'a [AppEntry], pinned: &[String], recent: &[String]) -> Vec<&'a AppEntry> {
     let rank = |path: &str| {
-        if pinned.iter().any(|p| p.eq_ignore_ascii_case(path)) { (0, 0) }
+        if let Some(i) = pinned.iter().position(|p| p.eq_ignore_ascii_case(path)) { (0, i) }
         else if let Some(i) = recent.iter().position(|p| p.eq_ignore_ascii_case(path)) { (1, i) }
         else { (2, 0) }
     };
     let mut ordered: Vec<_> = apps.iter().collect();
     ordered.sort_by(|a, b| rank(&a.path).cmp(&rank(&b.path)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    ordered
+}
+
+/// Orders launchpad apps honoring:
+/// 1) `hidden` filter (skipped when `include_hidden` is true),
+/// 2) `pinned` (in user pin order),
+/// 3) `custom_order` (explicit drag-reordered paths) if non-empty,
+/// 4) `dock_order` (MyDockFinder `padconfig.xml` names in exact page/slot order),
+/// 5) alphabetical fallback for any remaining apps.
+pub fn order_apps_with_preferences<'a>(
+    apps: &'a [AppEntry],
+    pinned: &[String],
+    custom_order: &[String],
+    dock_order: &[String],
+    hidden: &[String],
+    include_hidden: bool,
+) -> Vec<&'a AppEntry> {
+    let mut ordered: Vec<&'a AppEntry> = apps
+        .iter()
+        .filter(|app| {
+            include_hidden || !hidden.iter().any(|h| h.eq_ignore_ascii_case(&app.path))
+        })
+        .collect();
+
+    let rank = |app: &AppEntry| -> (u8, usize) {
+        if let Some(i) = pinned.iter().position(|p| p.eq_ignore_ascii_case(&app.path)) {
+            return (0, i);
+        }
+        if !custom_order.is_empty() {
+            if let Some(i) = custom_order.iter().position(|p| p.eq_ignore_ascii_case(&app.path)) {
+                return (1, i);
+            }
+        }
+        if !dock_order.is_empty() {
+            let lname = app.name.to_lowercase();
+            if let Some(i) = dock_order.iter().position(|d| d.to_lowercase() == lname) {
+                return (2, i);
+            }
+        }
+        (3, 0)
+    };
+
+    ordered.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     ordered
 }
 
@@ -93,4 +140,18 @@ mod tests {
     #[test] fn filters_prefix_substring_and_initials() { let a=apps(); assert_eq!(filter_apps(&a,"cal").len(),2); assert_eq!(filter_apps(&a,"vsc")[0].path,"vscode"); }
     #[test] fn calculator_obeys_precedence_and_rejects_invalid() { assert_eq!(eval_calc("(2+3)*4.5"),Some(22.5)); assert_eq!(eval_calc("1/0"),None); assert_eq!(eval_calc("2+"),None); }
     #[test] fn pinned_and_recent_are_first() { let a=apps(); let o=order_apps(&a,&["vscode".into()],&["calendar".into()]); assert_eq!(o[0].path,"vscode"); assert_eq!(o[1].path,"calendar"); }
+    #[test]
+    fn dock_order_custom_order_and_hidden_preferences_work() {
+        let a = apps();
+        let dock = vec!["Calendar App".into(), "Calculator".into(), "Visual Studio Code".into()];
+        let o = order_apps_with_preferences(&a, &[], &[], &dock, &[], false);
+        assert_eq!(o.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["calendar", "calc", "vscode"]);
+
+        let custom = vec!["calc".into(), "vscode".into(), "calendar".into()];
+        let o2 = order_apps_with_preferences(&a, &[], &custom, &dock, &["vscode".into()], false);
+        assert_eq!(o2.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["calc", "calendar"]);
+
+        let o3 = order_apps_with_preferences(&a, &[], &custom, &dock, &["vscode".into()], true);
+        assert_eq!(o3.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), vec!["calc", "vscode", "calendar"]);
+    }
 }
