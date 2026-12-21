@@ -4,7 +4,7 @@ use crate::wallpapers::extract_wallpaper_thumb_bgra;
 use crate::winhttp::{http_get_bytes, http_get_with_headers};
 use chrono::{Local, NaiveDateTime};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use moonisle_core::state::MediaState;
+use moonisle_core::state::{LyricWordSpan, MediaState};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -303,6 +303,7 @@ enum SourceKind {
 struct LyricLine {
     start: f64,
     text: String,
+    words: Vec<LyricWordSpan>,
 }
 
 struct SmtcAnchor {
@@ -379,6 +380,9 @@ impl MediaMonitor {
                     lyric_next: String::new(),
                     lyric_progress: 0.0,
                     lyric_offset_sec: 0.0,
+                    lyric_line_start: 0.0,
+                    lyric_line_end: 0.0,
+                    lyric_words: Vec::new(),
                     cover_url: song.cover_url.clone(),
                     cover_luma: 0.35,
                 }
@@ -433,11 +437,15 @@ impl MediaMonitor {
 
         let offset_sec = self.lyric_offset_ms.load(Ordering::Relaxed) as f64 / 1000.0;
         let lyric_pos = (state.pos_sec + offset_sec).max(0.0);
-        let (cur, next, prog) = lyric_triplet(&self.lyric_lines, lyric_pos, state.dur_sec);
+        let (cur, next, prog, line_start, line_end, words) =
+            lyric_snapshot(&self.lyric_lines, lyric_pos, state.dur_sec);
         state.lyric_cur = cur;
         state.lyric_next = next;
         state.lyric_progress = prog;
         state.lyric_offset_sec = offset_sec;
+        state.lyric_line_start = line_start;
+        state.lyric_line_end = line_end;
+        state.lyric_words = words;
         state
     }
 
@@ -468,12 +476,23 @@ impl MediaMonitor {
     }
 }
 
-fn lyric_triplet(lines: &[LyricLine], pos: f64, dur_sec: f64) -> (String, String, f32) {
+fn lyric_snapshot(
+    lines: &[LyricLine],
+    pos: f64,
+    dur_sec: f64,
+) -> (String, String, f32, f64, f64, Vec<LyricWordSpan>) {
     if lines.is_empty() {
-        return (String::new(), String::new(), 0.0);
+        return (String::new(), String::new(), 0.0, 0.0, 0.0, Vec::new());
     }
     if pos + 0.001 < lines[0].start {
-        return (String::new(), lines[0].text.clone(), 0.0);
+        return (
+            String::new(),
+            lines[0].text.clone(),
+            0.0,
+            0.0,
+            lines[0].start,
+            Vec::new(),
+        );
     }
     let idx = match lines
         .binary_search_by(|l| l.start.partial_cmp(&pos).unwrap_or(std::cmp::Ordering::Equal))
@@ -481,16 +500,35 @@ fn lyric_triplet(lines: &[LyricLine], pos: f64, dur_sec: f64) -> (String, String
         Ok(i) => i,
         Err(i) => i.saturating_sub(1),
     };
-    let cur = lines[idx].text.clone();
+    let line = &lines[idx];
+    let cur = line.text.clone();
     let next_line = lines.get(idx + 1);
     let next = next_line.map(|l| l.text.clone()).unwrap_or_default();
-    let line_start = lines[idx].start;
+    let line_start = line.start;
     let line_end = next_line
         .map(|l| l.start)
         .unwrap_or_else(|| if dur_sec > line_start { dur_sec } else { line_start + 5.0 });
     let span = (line_end - line_start).max(0.4);
-    let prog = ((pos - line_start) / span).clamp(0.0, 1.0) as f32;
-    (cur, next, prog)
+    let prog = if !line.words.is_empty() {
+        let total_chars: usize = line.words.iter().map(|w| w.text.chars().count()).sum();
+        if total_chars == 0 {
+            ((pos - line_start) / span).clamp(0.0, 1.0) as f32
+        } else {
+            let mut done = 0.0f64;
+            for w in &line.words {
+                let c = w.text.chars().count() as f64;
+                if pos <= w.start_sec {
+                    break;
+                }
+                let wt = ((pos - w.start_sec) / w.dur_sec.max(0.04)).clamp(0.0, 1.0);
+                done += c * wt;
+            }
+            (done / total_chars as f64).clamp(0.0, 1.0) as f32
+        }
+    } else {
+        ((pos - line_start) / span).clamp(0.0, 1.0) as f32
+    };
+    (cur, next, prog, line_start, line_end, line.words.clone())
 }
 
 /// Downloads an album cover URL into a temp file, decodes via Windows Shell into BGRA,
@@ -710,9 +748,27 @@ fn fetch_lyrics_remote(rid: &str, title: &str, artist: &str) -> Vec<LyricLine> {
 fn parse_lrc(text: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     let mut offset_sec: f64 = 0.0;
+    let mut kuwo_key: Option<(i64, i64)> = None;
+
     for raw in text.lines() {
         let raw = raw.trim_end_matches('\r').trim();
         if raw.is_empty() {
+            continue;
+        }
+        if let Some(rest) = raw
+            .strip_prefix("[kuwo:")
+            .or_else(|| raw.strip_prefix("[KUWO:"))
+        {
+            if let Some(end) = rest.find(']') {
+                let code = rest[..end].trim();
+                if let Ok(k) = i64::from_str_radix(code, 8) {
+                    let k1 = k / 10;
+                    let k2 = k % 10;
+                    if k1 > 0 && k2 > 0 {
+                        kuwo_key = Some((k1, k2));
+                    }
+                }
+            }
             continue;
         }
         if let Some(rest) = raw
@@ -744,14 +800,34 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
         if stamps.is_empty() {
             continue;
         }
-        let text_part = strip_word_tags(rest).trim().to_string();
+        let rel_words = parse_word_spans(rest, kuwo_key);
+        let text_part = if !rel_words.is_empty() {
+            rel_words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        } else {
+            strip_word_tags(rest).trim().to_string()
+        };
         if text_part.is_empty() {
             continue;
         }
         for start in stamps {
+            let line_start = (start - offset_sec).max(0.0);
+            let words = rel_words
+                .iter()
+                .map(|w| LyricWordSpan {
+                    text: w.text.clone(),
+                    start_sec: (line_start + w.start_sec).max(0.0),
+                    dur_sec: w.dur_sec,
+                })
+                .collect();
             lines.push(LyricLine {
-                start: (start - offset_sec).max(0.0),
+                start: line_start,
                 text: text_part.clone(),
+                words,
             });
         }
     }
@@ -761,6 +837,63 @@ fn parse_lrc(text: &str) -> Vec<LyricLine> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     lines
+}
+
+/// Parses Kuwo/Bodian `<a,b>text` word timings using `[kuwo:octal]` key `(k1, k2)`,
+/// returning spans whose `start_sec` is relative to the line start.
+fn parse_word_spans(body: &str, kuwo_key: Option<(i64, i64)>) -> Vec<LyricWordSpan> {
+    if !body.contains('<') {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(open) = rest.find('<') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('>') else {
+            break;
+        };
+        let tag = &after_open[..close];
+        let after_close = &after_open[close + 1..];
+        let next_open = after_close.find('<').unwrap_or(after_close.len());
+        let word_text = &after_close[..next_open];
+        rest = &after_close[next_open..];
+
+        if word_text.is_empty() {
+            continue;
+        }
+        let mut parts = tag.split(',');
+        let Some(a) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+        let Some(b) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
+            continue;
+        };
+
+        let (offset_ms, dur_ms) = if let Some((k1, k2)) = kuwo_key {
+            let off = (a + b) as f64 / (2.0 * k1 as f64);
+            let dur = (a - b) as f64 / (2.0 * k2 as f64);
+            (off, dur)
+        } else if a >= 0 && b > 0 {
+            (a as f64, b as f64)
+        } else {
+            continue;
+        };
+
+        if !offset_ms.is_finite() || !dur_ms.is_finite() {
+            continue;
+        }
+        let dur_sec = if word_text.trim().is_empty() && dur_ms <= 0.0 {
+            0.0
+        } else {
+            (dur_ms / 1000.0).clamp(0.04, 15.0)
+        };
+        out.push(LyricWordSpan {
+            text: word_text.to_string(),
+            start_sec: (offset_ms / 1000.0).max(0.0),
+            dur_sec,
+        });
+    }
+    out
 }
 
 fn parse_lrc_stamp(tag: &str) -> Option<f64> {
@@ -962,6 +1095,9 @@ fn read_smtc_state(session: &GlobalSystemMediaTransportControlsSession) -> Media
         lyric_next: String::new(),
         lyric_progress: 0.0,
         lyric_offset_sec: 0.0,
+        lyric_line_start: 0.0,
+        lyric_line_end: 0.0,
+        lyric_words: Vec::new(),
         cover_url: String::new(),
         cover_luma: 0.35,
     }
@@ -1055,5 +1191,24 @@ fn bodian_window_exists() -> bool {
     unsafe {
         FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok()
             || FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_kuwo_octal_word_timings() {
+        let sample = "[kuwo:114]\n[00:17.872]<1050,-1050>石<2191,259>板<3342,1362>桥\n";
+        let lines = parse_lrc(sample);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "石板桥");
+        assert_eq!(lines[0].words.len(), 3);
+        assert!((lines[0].words[0].start_sec - 17.872).abs() < 1e-3);
+        assert!((lines[0].words[0].dur_sec - 0.175).abs() < 1e-3);
+        assert!((lines[0].words[1].start_sec - (17.872 + 0.175)).abs() < 1e-3);
+        assert!((lines[0].words[1].dur_sec - 0.161).abs() < 1e-3);
+        assert!((lines[0].words[2].start_sec - (17.872 + 0.336)).abs() < 1e-3);
     }
 }

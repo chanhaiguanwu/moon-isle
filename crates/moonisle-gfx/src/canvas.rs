@@ -391,6 +391,214 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Draws word-timed serif karaoke lyrics with GPU-accelerated per-word sweep,
+    /// subtle eased scale/lift on active syllables (zero layout reflow), and smooth horizontal scrolling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_serif_text_karaoke_words(
+        &self,
+        words: &[(&str, f64, f64)],
+        now_sec: f64,
+        rect: RectF,
+        size: f32,
+        weight: TextWeight,
+        dim_color: Color,
+        lit_color: Color,
+    ) {
+        if words.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let Ok(fmt) = self
+            .gpu
+            .text_format_family(size, weight, TextAlign::Left, false, true, true)
+        else {
+            return;
+        };
+
+        struct MeasuredWord {
+            wide: Vec<u16>,
+            x: f32,
+            w: f32,
+            start_sec: f64,
+            dur_sec: f64,
+            is_space: bool,
+        }
+
+        let mut measured = Vec::with_capacity(words.len());
+        let mut cursor_x = 0.0f32;
+        let mut active_x = 0.0f32;
+
+        unsafe {
+            for &(text, start_sec, dur_sec) in words {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                if wide.is_empty() {
+                    continue;
+                }
+                let is_space = text.trim().is_empty();
+                let advance = self
+                    .gpu
+                    .dwrite_factory
+                    .CreateTextLayout(&wide, &fmt, 4096.0, rect.h.max(1.0))
+                    .ok()
+                    .and_then(|layout| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        layout.GetMetrics(&mut m).ok().map(|_| {
+                            if m.widthIncludingTrailingWhitespace > 0.1 {
+                                m.widthIncludingTrailingWhitespace
+                            } else {
+                                m.width
+                            }
+                        })
+                    })
+                    .unwrap_or(size * 0.6)
+                    .max(1.0);
+
+                let dur = if is_space { 0.0 } else { dur_sec.max(0.05) };
+                if now_sec > start_sec {
+                    let wt = if dur > 0.0 {
+                        ((now_sec - start_sec) / dur).clamp(0.0, 1.0) as f32
+                    } else {
+                        1.0
+                    };
+                    active_x = cursor_x + advance * wt;
+                }
+                measured.push(MeasuredWord {
+                    wide,
+                    x: cursor_x,
+                    w: advance,
+                    start_sec,
+                    dur_sec: dur,
+                    is_space,
+                });
+                cursor_x += advance;
+            }
+
+            if measured.is_empty() {
+                return;
+            }
+
+            let total_w = cursor_x;
+            let scroll_x = if total_w > rect.w {
+                (active_x - rect.w * 0.42).clamp(0.0, total_w - rect.w)
+            } else {
+                0.0
+            };
+
+            // Outer clip with vertical headroom so eased lift/scale never clips ascenders
+            let outer_clip = RectF::new(rect.x - 2.0, rect.y - 6.0, rect.w + 4.0, rect.h + 12.0).to_d2d();
+            self.ctx
+                .PushAxisAlignedClip(&outer_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+            let mut base_transform = Matrix3x2::identity();
+            self.ctx.GetTransform(&mut base_transform);
+
+            let anchor_y = rect.y + rect.h * 0.68;
+
+            for mw in &measured {
+                let draw_x = rect.x + mw.x - scroll_x;
+                if draw_x + mw.w < rect.x - 12.0 || draw_x > rect.right() + 12.0 {
+                    continue;
+                }
+                if mw.is_space {
+                    continue;
+                }
+
+                let t = if now_sec <= mw.start_sec {
+                    0.0f32
+                } else {
+                    ((now_sec - mw.start_sec) / mw.dur_sec).clamp(0.0, 1.0) as f32
+                };
+
+                // Smooth eased lift during active syllable + 200ms gentle decay after completion
+                let post_sec = now_sec - (mw.start_sec + mw.dur_sec);
+                let lift = if now_sec <= mw.start_sec {
+                    0.0f32
+                } else if post_sec <= 0.0 {
+                    let rise_dur = (mw.dur_sec * 0.35).clamp(0.06, 0.14);
+                    let r = ((now_sec - mw.start_sec) / rise_dur).clamp(0.0, 1.0) as f32;
+                    1.0 - (1.0 - r).powi(3)
+                } else if post_sec < 0.20 {
+                    let d = (post_sec / 0.20) as f32;
+                    1.0 - d * d
+                } else {
+                    0.0f32
+                };
+
+                let has_xform = lift > 0.002;
+                if has_xform {
+                    let scale = 1.0 + 0.09 * lift;
+                    let lift_y = -1.8 * lift;
+                    let cx = draw_x + mw.w * 0.5;
+                    let local = Matrix3x2 {
+                        M11: scale,
+                        M12: 0.0,
+                        M21: 0.0,
+                        M22: scale,
+                        M31: cx * (1.0 - scale),
+                        M32: anchor_y * (1.0 - scale) + lift_y,
+                    };
+                    self.ctx.SetTransform(&(local * base_transform));
+                }
+
+                let word_rect = RectF::new(draw_x, rect.y, mw.w + 8.0, rect.h).to_d2d();
+
+                if t <= 0.001 {
+                    self.set_solid(dim_color);
+                    self.ctx.DrawText(
+                        &mw.wide,
+                        &fmt,
+                        &word_rect,
+                        self.solid_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                } else if t >= 0.999 {
+                    self.set_solid(lit_color);
+                    self.ctx.DrawText(
+                        &mw.wide,
+                        &fmt,
+                        &word_rect,
+                        self.solid_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                } else {
+                    self.set_solid(dim_color);
+                    self.ctx.DrawText(
+                        &mw.wide,
+                        &fmt,
+                        &word_rect,
+                        self.solid_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                    );
+
+                    let lit_w = mw.w * t;
+                    if lit_w > 0.4 {
+                        let word_clip = RectF::new(draw_x, rect.y - 6.0, lit_w, rect.h + 12.0).to_d2d();
+                        self.ctx
+                            .PushAxisAlignedClip(&word_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                        self.set_solid(lit_color);
+                        self.ctx.DrawText(
+                            &mw.wide,
+                            &fmt,
+                            &word_rect,
+                            self.solid_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                        self.ctx.PopAxisAlignedClip();
+                    }
+                }
+
+                if has_xform {
+                    self.ctx.SetTransform(&base_transform);
+                }
+            }
+
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
     pub fn fill_triangle(&self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
         unsafe {
             let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else {

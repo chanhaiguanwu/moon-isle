@@ -233,6 +233,7 @@ fn main() -> Result<()> {
                     if !m.cover_url.is_empty() && m.cover_url == last_cover_luma.0 {
                         m.cover_luma = last_cover_luma.1;
                     }
+                    island.sync_media_clock(&m);
                     snap.media = m;
                     island.dirty = true;
                     widgets.dirty = true;

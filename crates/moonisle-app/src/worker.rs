@@ -243,7 +243,7 @@ impl BackgroundRuntime {
                     notify_m();
 
                     while !stop_m.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(160));
+                        std::thread::sleep(Duration::from_millis(80));
                         let cur = monitor.query();
                         media_audio_only_m.store(cur.audio_only, Ordering::Relaxed);
                         if !cur.cover_url.is_empty() && cur.cover_url != fetched_cover {
@@ -259,10 +259,10 @@ impl BackgroundRuntime {
                             || cur.audio_only != last.audio_only
                             || cur.lyric_cur != last.lyric_cur
                             || cur.lyric_next != last.lyric_next
+                            || cur.lyric_words != last.lyric_words
                             || cur.cover_url != last.cover_url
                             || (cur.lyric_offset_sec - last.lyric_offset_sec).abs() > 0.01
-                            || (cur.playing && (cur.lyric_progress - last.lyric_progress).abs() >= 0.025)
-                            || (cur.playing && (cur.pos_sec - last.pos_sec).abs() >= 0.45);
+                            || (cur.playing && (cur.pos_sec - last.pos_sec).abs() >= 0.30);
                         if changed {
                             last = cur.clone();
                             let _ = ev_tx_m.send(WorkerEvent::MediaUpdate(cur));

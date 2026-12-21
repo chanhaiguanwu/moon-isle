@@ -37,6 +37,13 @@ pub enum DockEntryKind {
     Settings,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LyricWordSpan {
+    pub text: String,
+    pub start_sec: f64,
+    pub dur_sec: f64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MediaState {
     pub active: bool,
@@ -51,6 +58,9 @@ pub struct MediaState {
     pub lyric_next: String,
     pub lyric_progress: f32,
     pub lyric_offset_sec: f64,
+    pub lyric_line_start: f64,
+    pub lyric_line_end: f64,
+    pub lyric_words: Vec<LyricWordSpan>,
     pub cover_url: String,
     pub cover_luma: f32,
 }

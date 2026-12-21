@@ -2,7 +2,7 @@ use crate::actions::AppAction;
 use moonisle_core::config::MacDeskConfig;
 use moonisle_core::dock_metrics::Spring;
 use moonisle_core::island_model::{get_visible_tabs, is_island_visible, resolve_compact_slot};
-use moonisle_core::state::{AppSnapshot, IslandRuntimeState};
+use moonisle_core::state::{AppSnapshot, IslandRuntimeState, MediaState};
 use moonisle_gfx::canvas::{GlassCanvas, RectF};
 use moonisle_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use moonisle_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
@@ -46,6 +46,10 @@ pub struct DynamicIslandView {
     wave_phase: f32,
     last_wave_tick: Instant,
     last_topmost_tick: Instant,
+    media_clock_key: String,
+    media_anchor_pos: f64,
+    media_anchor_at: Instant,
+    media_render_pos: f64,
     pill_rect: RectF,
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
@@ -94,12 +98,28 @@ impl DynamicIslandView {
             wave_phase: 0.0,
             last_wave_tick: Instant::now(),
             last_topmost_tick: Instant::now(),
+            media_clock_key: String::new(),
+            media_anchor_pos: 0.0,
+            media_anchor_at: Instant::now(),
+            media_render_pos: 0.0,
             pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
             dirty: true,
         })
+    }
+
+    pub fn sync_media_clock(&mut self, media: &MediaState) {
+        let key = format!("{}|{}|{}", media.title, media.artist, media.app_name);
+        let now = Instant::now();
+        let song_changed = key != self.media_clock_key;
+        self.media_clock_key = key;
+        self.media_anchor_pos = media.pos_sec.max(0.0);
+        self.media_anchor_at = now;
+        if song_changed || !media.playing || (self.media_anchor_pos - self.media_render_pos).abs() > 0.35 {
+            self.media_render_pos = self.media_anchor_pos;
+        }
     }
 
     pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
@@ -263,11 +283,41 @@ impl DynamicIslandView {
             self.last_topmost_tick = Instant::now();
             self.win.bring_to_topmost();
         }
+        let karaoke_active = self.expanded
+            && self.active_tab == "media"
+            && st.media.playing
+            && self.osd_banner.is_none();
+
+        if st.media.active {
+            let target_pos = if st.media.playing {
+                self.media_anchor_pos + self.media_anchor_at.elapsed().as_secs_f64()
+            } else {
+                self.media_anchor_pos
+            };
+            let clamped = if st.media.dur_sec > 1.0 {
+                target_pos.clamp(0.0, st.media.dur_sec)
+            } else {
+                target_pos.max(0.0)
+            };
+            let diff = clamped - self.media_render_pos;
+            if diff.abs() > 0.35 || diff.abs() < 0.001 {
+                self.media_render_pos = clamped;
+            } else {
+                self.media_render_pos += diff * 0.25;
+            }
+        }
+
         let wave_active = st.media.playing
             && self.osd_banner.is_none()
             && ((slot.slot == "media" && !self.expanded)
                 || (self.expanded && self.active_tab == "media"));
-        if wave_active {
+        if karaoke_active {
+            let elapsed = self.last_wave_tick.elapsed().as_secs_f32();
+            self.last_wave_tick = Instant::now();
+            self.wave_phase = (self.wave_phase + elapsed * 7.5) % std::f32::consts::TAU;
+            animating = true;
+            self.dirty = true;
+        } else if wave_active {
             if self.last_wave_tick.elapsed() >= std::time::Duration::from_millis(75) {
                 let elapsed = self.last_wave_tick.elapsed().as_secs_f32();
                 self.last_wave_tick = Instant::now();
@@ -391,6 +441,15 @@ impl DynamicIslandView {
         };
         let cover_luma = st.media.cover_luma;
         let master_muted = snap.audio.muted;
+        let live_pos_sec = if st.media.active {
+            if st.media.dur_sec > 1.0 {
+                self.media_render_pos.clamp(0.0, st.media.dur_sec)
+            } else {
+                self.media_render_pos.max(0.0)
+            }
+        } else {
+            st.media.pos_sec
+        };
 
         let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
             let moon = Color::rgb_u8(242, 232, 208, 1.0);
@@ -671,26 +730,50 @@ impl DynamicIslandView {
 
                 // Row 2: Frameless 22px Serif Karaoke Lyric + 13px Next Line
                 let lyric_y = pill.y + 92.0;
-                let cur_lyric = if !st.media.lyric_cur.is_empty() {
-                    st.media.lyric_cur.as_str()
-                } else if st.media.active {
-                    title
+                let lyric_rect = RectF::new(inner_x, lyric_y, inner_w, 34.0);
+                let live_lyric_pos = (live_pos_sec + st.media.lyric_offset_sec).max(0.0);
+                if !st.media.lyric_words.is_empty() {
+                    let word_slices: Vec<(&str, f64, f64)> = st
+                        .media
+                        .lyric_words
+                        .iter()
+                        .map(|w| (w.text.as_str(), w.start_sec, w.dur_sec))
+                        .collect();
+                    c.draw_serif_text_karaoke_words(
+                        &word_slices,
+                        live_lyric_pos,
+                        lyric_rect,
+                        22.0,
+                        TextWeight::Bold,
+                        moon_dim,
+                        moon_lit,
+                    );
                 } else {
-                    "打开波点音乐开始播放"
-                };
-                c.draw_serif_text_karaoke(
-                    cur_lyric,
-                    RectF::new(inner_x, lyric_y, inner_w, 34.0),
-                    22.0,
-                    TextWeight::Bold,
-                    moon_dim,
-                    moon_lit,
-                    if st.media.lyric_cur.is_empty() {
+                    let cur_lyric = if !st.media.lyric_cur.is_empty() {
+                        st.media.lyric_cur.as_str()
+                    } else if st.media.active {
+                        title
+                    } else {
+                        "打开波点音乐开始播放"
+                    };
+                    let live_prog = if st.media.lyric_cur.is_empty() {
                         1.0
+                    } else if st.media.lyric_line_end > st.media.lyric_line_start {
+                        let span = (st.media.lyric_line_end - st.media.lyric_line_start).max(0.4);
+                        ((live_lyric_pos - st.media.lyric_line_start) / span).clamp(0.0, 1.0) as f32
                     } else {
                         st.media.lyric_progress
-                    },
-                );
+                    };
+                    c.draw_serif_text_karaoke(
+                        cur_lyric,
+                        lyric_rect,
+                        22.0,
+                        TextWeight::Bold,
+                        moon_dim,
+                        moon_lit,
+                        live_prog,
+                    );
+                }
                 let next_lyric = if !st.media.lyric_next.is_empty() {
                     st.media.lyric_next.as_str()
                 } else if st.media.lyric_offset_sec.abs() > 0.05 {
@@ -715,7 +798,7 @@ impl DynamicIslandView {
                     let s = secs.max(0.0).floor() as u64;
                     format!("{}:{:02}", s / 60, s % 60)
                 };
-                let pos_str = fmt_ms(st.media.pos_sec);
+                let pos_str = fmt_ms(live_pos_sec);
                 let dur_str = fmt_ms(st.media.dur_sec);
                 c.draw_text(
                     &pos_str,
@@ -734,7 +817,7 @@ impl DynamicIslandView {
                     TextAlign::Right,
                 );
                 let ratio = if st.media.dur_sec > 1.0 {
-                    (st.media.pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
+                    (live_pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
                 } else {
                     0.0
                 };
