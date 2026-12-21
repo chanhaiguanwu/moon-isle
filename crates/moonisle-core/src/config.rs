@@ -493,6 +493,7 @@ impl Default for QuickActionsConfig {
 pub struct IslandConfig {
     pub enabled: bool,
     pub placement: String, // split | below | notch
+    pub media_compact_width_percent: f32,
     pub takeover_osd: bool,
     pub collapse_when_all_off: bool,
     pub notif_badge: bool,
@@ -508,6 +509,7 @@ impl Default for IslandConfig {
         Self {
             enabled: true,
             placement: "split".into(),
+            media_compact_width_percent: 10.0,
             takeover_osd: true,
             collapse_when_all_off: true,
             notif_badge: true,
