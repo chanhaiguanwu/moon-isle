@@ -248,6 +248,7 @@ impl WidgetGalleryView {
     pub fn render(&mut self, gpu: &GpuDevice, snap: &AppSnapshot, theme: &Theme) {
         if !self.open {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         if self.opened_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(120)) {

@@ -182,6 +182,7 @@ impl WidgetsView {
     ) {
         if !cfg.widgets.enabled {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
 

@@ -59,6 +59,7 @@ static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
 static INTERCEPT_VOL: AtomicBool = AtomicBool::new(true);
 static INTERCEPT_WIN_TAP: AtomicBool = AtomicBool::new(false);
 static INTERCEPT_WIN_A: AtomicBool = AtomicBool::new(false);
+static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn key_down(vk: i32) -> bool {
     unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
@@ -264,11 +265,18 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
     let lock = HOOK_TX.get_or_init(|| Mutex::new(None));
     *lock.lock() = Some(tx);
 
+    // Re-entry guard (same pattern as osd_suppress::ensure_osd_hook_thread):
+    // a second call only redirects events to the new sender above, it must
+    // not install a second WH_KEYBOARD_LL hook or mask thread.
+    if HOOK_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
     let (mtx, mrx) = unbounded::<MaskCmd>();
     let mlock = MASK_TX.get_or_init(|| Mutex::new(None));
     *mlock.lock() = Some(mtx);
 
-    std::thread::Builder::new()
+    let mask_spawn = std::thread::Builder::new()
         .name("macdesk-keymask".into())
         .spawn(move || {
             while let Ok(cmd) = mrx.recv() {
@@ -281,14 +289,18 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
                     }
                 }
             }
-        })
-        .ok();
+        });
+    if mask_spawn.is_err() {
+        HOOK_STARTED.store(false, Ordering::SeqCst);
+        return;
+    }
 
-    std::thread::Builder::new()
+    let hook_spawn = std::thread::Builder::new()
         .name("macdesk-keyhook".into())
         .spawn(move || unsafe {
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0)
             else {
+                HOOK_STARTED.store(false, Ordering::SeqCst);
                 return;
             };
             let mut msg = MSG::default();
@@ -297,6 +309,9 @@ pub fn spawn_keyboard_hook_thread(tx: Sender<HotkeyEvent>) {
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWindowsHookEx(hook);
-        })
-        .ok();
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+        });
+    if hook_spawn.is_err() {
+        HOOK_STARTED.store(false, Ordering::SeqCst);
+    }
 }
