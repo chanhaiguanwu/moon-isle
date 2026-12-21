@@ -89,7 +89,7 @@ pub struct DynamicIslandView {
 
 impl DynamicIslandView {
     const WIN_W: i32 = 880;
-    const WIN_H_COMPACT: i32 = 42;
+    const WIN_H_COMPACT: i32 = 64;
     const WIN_H_EXPANDED: i32 = 256;
     const WIN_H_EXPANDED_TALL: i32 = 348;
 
@@ -551,6 +551,8 @@ impl DynamicIslandView {
         let idle_width = (logical_screen_w * 0.04).clamp(68.0, 112.0);
         let (target_w, target_h) = if self.osd_banner.is_some() {
             (280.0, 40.0)
+        } else if self.launchpad_open {
+            (640.0, 300.0)
         } else if self.expanded {
             (
                 436.0,
@@ -562,8 +564,6 @@ impl DynamicIslandView {
                     214.0
                 },
             )
-        } else if self.launchpad_open {
-            (640.0, 300.0)
         } else if !self.expanded && slot.slot == "timer" {
             // Atoll live-activity form: wide capsule (~40% screen, up to
             // 700), stopwatch at the left end, big time at the right end,
@@ -681,12 +681,12 @@ impl DynamicIslandView {
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
         self.pill_rect = pill;
-        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(34.0, 44.0);
+        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(28.0, 30.0);
         let bubble_x = pill.right() + 8.0 - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
-        let bubble = RectF::new(bubble_x, pill.y, bubble_d, bubble_d);
+        let bubble = RectF::new(bubble_x, pill.cy() - bubble_d * 0.5, bubble_d, bubble_d);
         self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
         let sat_x = if secondary.is_some() && self.osd_banner.is_none() { bubble.right() + 7.0 } else { pill.right() + 8.0 };
-        self.satellite_rect = RectF::new(sat_x, pill.y + 1.0, 28.0, 28.0);
+        self.satellite_rect = RectF::new(sat_x, pill.cy() - 14.0, 28.0, 28.0);
 
         let is_expanded = self.expanded && self.osd_banner.is_none() && ph > 90.0;
         let osd_opt = self.osd_banner.clone();

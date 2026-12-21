@@ -1,3 +1,4 @@
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use crate::canvas::GlassCanvas;
 use crate::device::GpuDevice;
 use anyhow::{anyhow, Context, Result};
@@ -27,7 +28,7 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
     LoadCursorW, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, SetFocus, ShowWindow, ShowWindowAsync, CS_DBLCLKS, GWLP_USERDATA,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, CS_DBLCLKS, GWLP_USERDATA,
     GWL_EXSTYLE, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DROPFILES,
@@ -423,7 +424,7 @@ impl ComposedWindow {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
             let _ = SetForegroundWindow(self.hwnd);
-            let _ = SetFocus(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
         }
         self.no_activate = false;
     }
