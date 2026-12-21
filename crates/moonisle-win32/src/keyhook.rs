@@ -218,11 +218,12 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             // 3. MacDesk Global Hotkeys
             if is_down {
                 let mut ev: Option<HotkeyEvent> = None;
-                if alt && !ctrl && !shift && vk == VK_F1.0 {
+                // Defaults swapped with StageWall for the launchpad shortcut.
+                if alt && !ctrl && !shift && vk == VK_SPACE.0 {
                     ev = Some(HotkeyEvent::ToggleLaunchpad);
                 } else if alt && !ctrl && !shift && vk == VK_OEM_3.0 {
                     ev = Some(HotkeyEvent::ToggleSwitcher);
-                } else if alt && !ctrl && !shift && vk == VK_SPACE.0 {
+                } else if alt && !ctrl && !shift && vk == VK_F1.0 {
                     ev = Some(HotkeyEvent::ToggleStageWall);
                 } else if alt && shift && !ctrl && vk == b'C' as u16 {
                     ev = Some(HotkeyEvent::StartColorPicker);

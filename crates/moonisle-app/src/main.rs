@@ -6,6 +6,7 @@ mod worker;
 
 use actions::AppAction;
 use anyhow::Result;
+use crossbeam_channel::unbounded;
 use moonisle_core::config::{ConfigStore, WidgetItemConfig};
 use moonisle_core::state::AppSnapshot;
 use moonisle_gfx::device::GpuDevice;
@@ -14,6 +15,7 @@ use moonisle_gfx::theme::Theme;
 use moonisle_win32::drag_drop::start_file_drag_out;
 use moonisle_win32::osd_suppress::suppress_win10_native_osd;
 use moonisle_win32::traybridge::OwnTrayIcon;
+use moonisle_win32::keyhook::{spawn_keyboard_hook_thread, HotkeyEvent};
 use moonisle_win32::util::{set_os_dark_mode, shell_open, to_wide};
 use moonisle_win32::windows::{
     get_cursor_pos, get_primary_monitor_rects, is_any_mouse_button_down, power_action,
@@ -165,6 +167,8 @@ fn main() -> Result<()> {
 
     let mut snap = AppSnapshot::default();
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
+    let (hotkey_tx, hotkey_rx) = unbounded();
+    spawn_keyboard_hook_thread(hotkey_tx);
     let mut last_frame = Instant::now();
     let mut last_clock_sec = chrono::Local::now().timestamp();
     let mut last_cover_luma: (String, f32) = (String::new(), 0.35);
@@ -190,6 +194,15 @@ fn main() -> Result<()> {
         }
         if !running {
             break;
+        }
+
+        while let Ok(ev) = hotkey_rx.try_recv() {
+            match ev {
+                HotkeyEvent::ToggleLaunchpad => actions.push(AppAction::ToggleLaunchpad),
+                HotkeyEvent::ToggleStageWall => actions.push(AppAction::ToggleStageWall),
+                HotkeyEvent::StartColorPicker => actions.push(AppAction::StartColorPicker),
+                _ => {}
+            }
         }
 
         // Drain worker events
@@ -285,10 +298,12 @@ fn main() -> Result<()> {
         island.update_global_cursor(gx_phys as f32 / scale, gy_phys as f32 / scale);
 
         let mouse_down = is_any_mouse_button_down();
-        if mouse_down && !prev_mouse_down && island.expanded {
+        if mouse_down && !prev_mouse_down && (island.expanded || island.launchpad_open) {
             if !island.contains_screen_point(gx_phys, gy_phys) {
+                island.launchpad_open = false;
                 island.expanded = false;
                 island.notif_selected = None;
+                island.win.restore_no_activate();
                 island.dirty = true;
             }
         }
@@ -507,11 +522,26 @@ fn main() -> Result<()> {
                     island.dirty = true;
                 }
                 AppAction::PowerAction(act) => power_action(act),
+                AppAction::ToggleLaunchpad => island.toggle_launchpad(),
+                AppAction::LaunchpadTogglePin(path) => {
+                    let pinned = &mut cfg_store.data.launchpad.pinned;
+                    if let Some(i) = pinned.iter().position(|p| p.eq_ignore_ascii_case(&path)) { pinned.remove(i); }
+                    else { pinned.push(path); }
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                }
+                AppAction::LaunchpadLaunch(path) => {
+                    let _ = moonisle_win32::app_index::launch_app(&path);
+                    let recent = &mut cfg_store.data.launchpad.recent;
+                    recent.retain(|p| !p.eq_ignore_ascii_case(&path));
+                    recent.insert(0, path);
+                    recent.truncate(12);
+                    let _ = cfg_store.save();
+                }
                 AppAction::SaveConfig => {
                     let _ = cfg_store.save();
                 }
-                AppAction::ToggleLaunchpad
-                | AppAction::ToggleStageWall
+                AppAction::ToggleStageWall
                 | AppAction::StartColorPicker => {}
             }
         }
