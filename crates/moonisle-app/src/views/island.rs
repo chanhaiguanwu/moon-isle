@@ -9,6 +9,9 @@ use moonisle_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec
 use moonisle_gfx::theme::{Color, Theme};
 use moonisle_gfx::widgets_ui::draw_pill_button;
 use moonisle_win32::finder_watch::{finder_bar_snapshot, take_finder_bar_changed};
+use moonisle_core::launchpad::{filter_apps, order_apps, AppEntry, eval_calc};
+use moonisle_win32::app_index;
+use moonisle_win32::icons::IconCache;
 use std::path::Path;
 use std::time::Instant;
 
@@ -58,6 +61,18 @@ pub struct DynamicIslandView {
     secondary_activity: Option<moonisle_core::island_model::CompactSlot>,
     manual_override: Option<ActivityKind>,
     activity_signature: Vec<ActivityKind>,
+    pub launchpad_open: bool,
+    launchpad_query: String,
+    launchpad_selected: usize,
+    launchpad_apps: Vec<AppEntry>,
+    launchpad_files: Vec<AppEntry>,
+    launchpad_prev_expanded: bool,
+    launchpad_prev_tab: String,
+    launchpad_opened_at: Instant,
+    launchpad_last_scan: Option<Instant>,
+    launchpad_hits: Vec<(RectF, String)>,
+    launchpad_icon_cache: IconCache,
+    satellite_rect: RectF,
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
     hover_pos: Option<(f32, f32)>,
@@ -65,7 +80,7 @@ pub struct DynamicIslandView {
 }
 
 impl DynamicIslandView {
-    const WIN_W: i32 = 560;
+    const WIN_W: i32 = 760;
     const WIN_H_COMPACT: i32 = 42;
     const WIN_H_EXPANDED: i32 = 256;
     const WIN_H_EXPANDED_TALL: i32 = 348;
@@ -116,6 +131,18 @@ impl DynamicIslandView {
             secondary_activity: None,
             manual_override: None,
             activity_signature: Vec::new(),
+            launchpad_open: false,
+            launchpad_query: String::new(),
+            launchpad_selected: 0,
+            launchpad_apps: Vec::new(),
+            launchpad_files: Vec::new(),
+            launchpad_prev_expanded: false,
+            launchpad_prev_tab: "media".into(),
+            launchpad_opened_at: Instant::now(),
+            launchpad_last_scan: None,
+            launchpad_hits: Vec::new(),
+            launchpad_icon_cache: IconCache::new(256),
+            satellite_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
@@ -145,13 +172,51 @@ impl DynamicIslandView {
         self.dirty = true;
     }
 
+    pub fn close_launchpad(&mut self) {
+        if !self.launchpad_open {
+            return;
+        }
+        self.launchpad_open = false;
+        self.expanded = self.launchpad_prev_expanded;
+        self.active_tab = self.launchpad_prev_tab.clone();
+        self.win.restore_no_activate();
+        self.dirty = true;
+    }
+
+    pub fn toggle_launchpad(&mut self) {
+        if self.launchpad_open {
+            self.close_launchpad();
+            return;
+        }
+        self.launchpad_prev_expanded = self.expanded;
+        self.launchpad_prev_tab = self.active_tab.clone();
+        // Reuse recent Start Menu / Recent scan for 60s to avoid blocking the UI thread on every toggle.
+        let need_scan = self
+            .launchpad_last_scan
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
+        if need_scan {
+            self.launchpad_apps = app_index::scan_apps();
+            self.launchpad_files = app_index::recent_files();
+            self.launchpad_last_scan = Some(Instant::now());
+        }
+        self.launchpad_query.clear();
+        self.launchpad_selected = 0;
+        self.launchpad_opened_at = Instant::now();
+        self.launchpad_open = true;
+        self.expanded = false;
+        self.win.activate_for_input();
+        self.dirty = true;
+    }
+
     pub fn update_global_cursor(&mut self, gx: f32, gy: f32) {
         let scale = self.win.dpi_scale.max(0.5);
         let win_lx = self.win.x as f32 / scale;
         let win_ly = self.win.y as f32 / scale;
         let lx = gx - win_lx;
         let ly = gy - win_ly;
-        let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly)
+        let inside = self.launchpad_open
+            || (self.osd_banner.is_none() && self.satellite_rect.inset(-4.0, -4.0).contains(lx, ly))
+            || self.pill_rect.inset(-4.0, -2.0).contains(lx, ly)
             || self.bubble_rect.inset(-4.0, -4.0).contains(lx, ly);
         self.win.set_click_through(!inside);
     }
@@ -160,7 +225,9 @@ impl DynamicIslandView {
         let scale = self.win.dpi_scale.max(0.5);
         let lx = gx_phys as f32 / scale - self.win.x as f32 / scale;
         let ly = gy_phys as f32 / scale - self.win.y as f32 / scale;
-        self.pill_rect.inset(-4.0, -4.0).contains(lx, ly)
+        (self.launchpad_open && lx >= 0.0 && lx <= Self::WIN_W as f32 && ly <= 320.0)
+            || (self.osd_banner.is_none() && self.satellite_rect.inset(-4.0, -4.0).contains(lx, ly))
+            || self.pill_rect.inset(-4.0, -4.0).contains(lx, ly)
             || self.bubble_rect.inset(-4.0, -4.0).contains(lx, ly)
     }
 
@@ -184,6 +251,23 @@ impl DynamicIslandView {
                     y,
                     button: MouseButton::Left,
                 } => {
+                    if self.launchpad_open {
+                        if let Some((_, path)) = self.launchpad_hits.iter().find(|(r, _)| r.contains(x, y)) {
+                            actions.push(AppAction::LaunchpadLaunch(path.clone()));
+                            self.close_launchpad();
+                        } else if !self.pill_rect.contains(x, y) {
+                            self.close_launchpad();
+                        }
+                        continue;
+                    }
+                    if self.satellite_rect.contains(x, y) {
+                        self.toggle_launchpad();
+                        continue;
+                    }
+                    if self.expanded && RectF::new(self.pill_rect.right() - 42.0, self.pill_rect.y + 10.0, 28.0, 28.0).contains(x, y) {
+                        self.toggle_launchpad();
+                        continue;
+                    }
                     if self.bubble_rect.contains(x, y) {
                         if let Some(activity) = &self.secondary_activity {
                             self.manual_override = Some(activity.kind.clone());
@@ -223,13 +307,46 @@ impl DynamicIslandView {
                 }
                 WindowEvent::PointerDown {
                     button: MouseButton::Right,
-                    ..
+                    x, y,
                 } => {
+                    if self.launchpad_open {
+                        if let Some((_, path)) = self.launchpad_hits.iter().find(|(r, _)| r.contains(x, y)) {
+                            actions.push(AppAction::LaunchpadTogglePin(path.clone()));
+                        }
+                        continue;
+                    }
                     self.expanded = !self.expanded;
                     if !self.expanded {
                         self.notif_selected = None;
                     }
                     self.dirty = true;
+                }
+                WindowEvent::Char { ch } if self.launchpad_open && !ch.is_control() => {
+                    self.launchpad_query.push(ch);
+                    self.launchpad_selected = 0;
+                    self.dirty = true;
+                }
+                WindowEvent::KeyDown { vk } if self.launchpad_open => {
+                    match vk {
+                        0x1B => self.close_launchpad(),
+                        0x08 => { self.launchpad_query.pop(); self.launchpad_selected = 0; }
+                        0x25 => self.launchpad_selected = self.launchpad_selected.saturating_sub(1),
+                        0x27 => self.launchpad_selected = (self.launchpad_selected + 1).min(self.launchpad_hits.len().saturating_sub(1)),
+                        0x26 => self.launchpad_selected = self.launchpad_selected.saturating_sub(8),
+                        0x28 => self.launchpad_selected = (self.launchpad_selected + 8).min(self.launchpad_hits.len().saturating_sub(1)),
+                        0x0D => {
+                            if let Some((_, path)) = self.launchpad_hits.get(self.launchpad_selected) {
+                                actions.push(AppAction::LaunchpadLaunch(path.clone()));
+                                self.close_launchpad();
+                            }
+                            // Calculator results remain visible in the search row; no clipboard API is wired here.
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                }
+                WindowEvent::Deactivated if self.launchpad_open => {
+                    self.close_launchpad();
                 }
                 WindowEvent::Wheel { delta, .. } => {
                     if self.expanded
@@ -305,6 +422,10 @@ impl DynamicIslandView {
         }
 
         let st = self.runtime_state(cfg, snap);
+        if self.launchpad_open && self.launchpad_opened_at.elapsed() < std::time::Duration::from_millis(430) {
+            self.dirty = true;
+            animating = true;
+        }
         let activities = resolve_activities(&cfg.island, &st);
         let signature: Vec<_> = activities.iter().map(|a| a.kind.clone()).collect();
         if signature != self.activity_signature {
@@ -404,6 +525,8 @@ impl DynamicIslandView {
                     214.0
                 },
             )
+        } else if self.launchpad_open {
+            (640.0, 300.0)
         } else if self.osd_banner.is_some() {
             (256.0, 36.0)
         } else {
@@ -464,12 +587,18 @@ impl DynamicIslandView {
             _ => 2,
         };
         let target_y = if finder.visible {
-            finder.rect.top + ((finder.rect.bottom - finder.rect.top) - (30.0 * self.win.dpi_scale) as i32) / 2
+            if self.launchpad_open {
+                finder.rect.bottom.max(fallback_y)
+            } else {
+                finder.rect.top + ((finder.rect.bottom - finder.rect.top) - (30.0 * self.win.dpi_scale) as i32) / 2
+            }
         } else { fallback_y };
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
         let need_tall = self.expanded || self.h_spring.value > 38.0;
-        let target_win_h = if detail_open || self.h_spring.value > 248.0 {
+        let target_win_h = if self.launchpad_open || self.h_spring.value > 256.0 {
+            320
+        } else if detail_open || self.h_spring.value > 248.0 {
             Self::WIN_H_EXPANDED_TALL
         } else if need_tall {
             Self::WIN_H_EXPANDED
@@ -504,7 +633,7 @@ impl DynamicIslandView {
             }
         }
 
-        let pw = self.w_spring.value.clamp(68.0, 444.0);
+        let pw = self.w_spring.value.clamp(68.0, 640.0);
         let ph = self.h_spring.value.clamp(28.0, 336.0);
         let px = (Self::WIN_W as f32 - pw) * 0.5;
         let py = 2.0;
@@ -514,6 +643,8 @@ impl DynamicIslandView {
         let bubble_x = pill.right() + 8.0 - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
         let bubble = RectF::new(bubble_x, pill.y, bubble_d, bubble_d);
         self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
+        let sat_x = if secondary.is_some() && self.osd_banner.is_none() { bubble.right() + 7.0 } else { pill.right() + 8.0 };
+        self.satellite_rect = RectF::new(sat_x, pill.y + 1.0, 28.0, 28.0);
 
         let is_expanded = self.expanded && ph > 90.0;
         let osd_opt = self.osd_banner.clone();
@@ -527,6 +658,48 @@ impl DynamicIslandView {
         self.notif_max_row = notif_max_row;
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
+        let lp_items: Vec<_> = if self.launchpad_open {
+            let lp_source = if self.launchpad_query.is_empty() {
+                order_apps(&self.launchpad_apps, &cfg.launchpad.pinned, &cfg.launchpad.recent)
+            } else {
+                filter_apps(&self.launchpad_apps, &self.launchpad_query)
+            };
+            let lp_limit = if self.launchpad_query.is_empty() { 16 } else { 12 };
+            let mut items: Vec<_> = lp_source
+                .into_iter()
+                .take(lp_limit)
+                .map(|app| {
+                    let pinned = cfg.launchpad.pinned.iter().any(|p| p.eq_ignore_ascii_case(&app.path));
+                    let bmp = self.launchpad_icon_cache.get_or_extract(&app.path, 48).and_then(|icon| {
+                        gpu.get_or_upload_bgra(&format!("launchpad:{}", app.path), icon.width, icon.height, &icon.pixels)
+                    });
+                    (app.name.clone(), app.path.clone(), pinned, bmp)
+                })
+                .collect();
+            if !self.launchpad_query.is_empty() {
+                for file in filter_apps(&self.launchpad_files, &self.launchpad_query)
+                    .into_iter()
+                    .take(16usize.saturating_sub(items.len()))
+                {
+                    items.push((format!("{} · 文件", file.name), file.path.clone(), false, None));
+                }
+            }
+            items
+        } else {
+            Vec::new()
+        };
+        let lp_hits: Vec<(RectF, String)> = lp_items.iter().enumerate().map(|(i, (_, path, _, _))| {
+            let col = i % 8; let row = i / 8;
+            (RectF::new(pill.x + 18.0 + col as f32 * 75.0, pill.y + 72.0 + row as f32 * 103.0, 70.0, 96.0), path.clone())
+        }).collect();
+        self.launchpad_hits = lp_hits;
+        let calc_result = if self.launchpad_open { eval_calc(&self.launchpad_query) } else { None };
+        let lp_selected = self.launchpad_selected;
+        let launchpad_open = self.launchpad_open;
+        let launchpad_query = self.launchpad_query.clone();
+        let satellite_rect = self.satellite_rect;
+        let show_satellite = self.osd_banner.is_none();
+        let launchpad_elapsed = self.launchpad_opened_at.elapsed().as_secs_f32();
 
         // Pre-scaled cover tiers (2x for HiDPI): expanded art is 56px,
         // compact wing art is 22px. Cached per cover URL, so a track change
@@ -574,6 +747,28 @@ impl DynamicIslandView {
             let slate_sub = Color::rgb_u8(169, 179, 198, 1.0);
             let slate_dim = Color::rgb_u8(163, 173, 192, 1.0);
             let ink_dark = Color::rgb_u8(20, 27, 43, 1.0);
+
+            if launchpad_open {
+                c.fill_rounded_rect(pill, 30.0, Color::rgba(11.0/255.0, 13.0/255.0, 19.0/255.0, 0.98));
+                c.stroke_rounded_rect(pill, 30.0, Color::rgba(1.0, 1.0, 1.0, 0.12), 1.0);
+                let search = RectF::new(pill.x + 22.0, pill.y + 16.0, pill.w - 44.0, 42.0);
+                c.fill_rounded_rect(search, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.075));
+                c.stroke_circle(search.x + 21.0, search.cy() - 1.0, 6.0, slate_sub, 1.7);
+                c.draw_line(search.x + 25.5, search.cy() + 3.5, search.x + 30.0, search.cy() + 8.0, slate_sub, 1.7);
+                c.draw_text(&launchpad_query, RectF::new(search.x + 42.0, search.y, search.w - 90.0, search.h), 16.0, TextWeight::Normal, moon_lit, TextAlign::Left);
+                if let Some(value) = calc_result { c.draw_text(&format!("= {}", value), RectF::new(search.right() - 100.0, search.y, 86.0, search.h), 14.0, TextWeight::SemiBold, theme.accent, TextAlign::Right); }
+                for (i, (name, _path, pinned, bmp)) in lp_items.iter().enumerate() {
+                    let col = i % 8; let row = i / 8;
+                    let tile = RectF::new(pill.x + 18.0 + col as f32 * 75.0, pill.y + 72.0 + row as f32 * 103.0, 70.0, 96.0);
+                    let alpha = ((launchpad_elapsed - i as f32 * 0.018) / 0.13).clamp(0.0, 1.0);
+                    if i == lp_selected { c.fill_rounded_rect(tile, 15.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * alpha)); }
+                    if let Some(icon) = bmp { c.draw_bitmap(icon, RectF::new(tile.cx() - 22.0, tile.y + 7.0, 44.0, 44.0), alpha); }
+                    else { c.fill_rounded_rect(RectF::new(tile.cx() - 20.0, tile.y + 9.0, 40.0, 40.0), 11.0, Color::rgba(1.0, 1.0, 1.0, 0.12 * alpha)); }
+                    if *pinned { c.fill_circle(tile.right() - 10.0, tile.y + 11.0, 3.0, theme.accent.with_alpha(alpha)); }
+                    c.draw_text(name, RectF::new(tile.x + 2.0, tile.y + 56.0, tile.w - 4.0, 30.0), 10.0, TextWeight::Normal, moon.with_alpha(alpha), TextAlign::Center);
+                }
+                return;
+            }
 
             // Corner radius interpolates continuously with pill height
             // (capsule ph/2 -> expanded card 30) instead of snapping at the
@@ -758,6 +953,11 @@ impl DynamicIslandView {
                             TextAlign::Center,
                         );
                     }
+                    if show_satellite {
+                        let r = satellite_rect;
+                        c.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::rgba(0.0, 0.0, 0.0, 0.86));
+                        for yy in 0..2 { for xx in 0..2 { c.fill_rounded_rect(RectF::new(r.x + 8.0 + xx as f32 * 6.0, r.y + 8.0 + yy as f32 * 6.0, 4.0, 4.0), 1.2, moon_lit); }}
+                    }
                 }
                 return;
             }
@@ -786,7 +986,7 @@ impl DynamicIslandView {
 
                 // Right-aligned equalizer (4 bars) + icon tabs (28x28 each)
                 let eq_w = 22.0;
-                let eq_x = pill.right() - pad_x - eq_w;
+                let eq_x = pill.right() - pad_x - eq_w - 36.0;
                 let eq_cy = pill.y + pad_top + 14.0;
                 for i in 0..4 {
                     let h = if st.media.playing {
@@ -1369,6 +1569,19 @@ impl DynamicIslandView {
                             rect,
                             action: action.clone(),
                         });
+                    }
+                }
+            }
+            if show_satellite && is_expanded {
+                let r = RectF::new(pill.right() - 42.0, pill.y + 10.0, 28.0, 28.0);
+                c.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::rgba(0.0, 0.0, 0.0, 0.86));
+                for yy in 0..2 {
+                    for xx in 0..2 {
+                        c.fill_rounded_rect(
+                            RectF::new(r.x + 8.0 + xx as f32 * 6.0, r.y + 8.0 + yy as f32 * 6.0, 4.0, 4.0),
+                            1.2,
+                            moon_lit,
+                        );
                     }
                 }
             }

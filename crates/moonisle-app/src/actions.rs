@@ -47,6 +47,8 @@ pub enum AppAction {
     ToggleDnd,
     ToggleDesktopIcons,
     ToggleLaunchpad,
+    LaunchpadTogglePin(String),
+    LaunchpadLaunch(String),
     ToggleStageWall,
     StartColorPicker,
     PowerAction(&'static str),

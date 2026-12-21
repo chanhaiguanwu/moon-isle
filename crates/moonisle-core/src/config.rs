@@ -236,13 +236,20 @@ impl Default for TrayConfig {
 pub struct LaunchpadConfig {
     pub hotkey: String,
     pub hide_app_names: bool,
+    #[serde(default)]
+    pub pinned: Vec<String>,
+    #[serde(default)]
+    pub recent: Vec<String>,
 }
 
 impl Default for LaunchpadConfig {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+F1".into(),
+            // Swapped with StageWall from the legacy defaults; configurable later.
+            hotkey: "Alt+Space".into(),
             hide_app_names: false,
+            pinned: Vec::new(),
+            recent: Vec::new(),
         }
     }
 }
@@ -264,7 +271,8 @@ impl Default for StageWallConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            hotkey: "Alt+Space".into(),
+            // Swapped with Launchpad from the legacy defaults; configurable later.
+            hotkey: "Alt+F1".into(),
             default_mode: "spatial".into(),
             columns: 4,
             show_in_menu_bar: true,

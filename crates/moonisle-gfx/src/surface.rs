@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -414,6 +416,28 @@ impl ComposedWindow {
 
     pub fn hwnd_isize(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    /// Temporarily allow this normally passive overlay to receive launchpad input.
+    pub fn activate_for_input(&mut self) {
+        if !self.no_activate { return; }
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style & !(WS_EX_NOACTIVATE.0 as isize));
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        self.no_activate = false;
+    }
+
+    /// Restore the passive overlay style after the launchpad closes.
+    pub fn restore_no_activate(&mut self) {
+        if self.no_activate { return; }
+        unsafe {
+            let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE.0 as isize);
+        }
+        self.no_activate = true;
     }
 
     pub fn drain_events(&self) -> Vec<WindowEvent> {
