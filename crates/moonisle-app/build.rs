@@ -33,10 +33,17 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     let ico_path = manifest_dir.join("..").join("..").join("assets").join("macdesk.ico");
     if !ico_path.exists() {
+        println!(
+            "cargo:warning=moonisle: icon not found at {}, exe will be built without icon/version resource",
+            ico_path.display()
+        );
         return;
     }
 
     let Some(rc_exe) = find_rc_exe() else {
+        println!(
+            "cargo:warning=moonisle: rc.exe not found (Windows SDK missing?), exe will be built without icon/version resource"
+        );
         return;
     };
 
@@ -97,6 +104,6 @@ END
         .status();
 
     if status.is_ok_and(|s| s.success()) && res_file.exists() {
-        println!("cargo:rustc-link-arg-bin=macdesk={}", res_file.display());
+        println!("cargo:rustc-link-arg-bin=moonisle={}", res_file.display());
     }
 }

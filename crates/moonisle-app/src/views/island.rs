@@ -367,6 +367,7 @@ impl DynamicIslandView {
     ) {
         if !is_island_visible(&cfg.island) || snap.fullscreen_active {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         if let Some(id) = self.notif_selected {
