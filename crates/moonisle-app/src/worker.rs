@@ -1,0 +1,357 @@
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use moonisle_core::ai_quota::collect_local_ai_quota;
+use moonisle_core::config::MacDeskConfig;
+use moonisle_core::state::{AppSnapshot, MediaState};
+use moonisle_win32::audio;
+use moonisle_win32::brightness;
+use moonisle_win32::icons::IconBitmap;
+use moonisle_win32::media;
+use moonisle_win32::net_stats::{check_privacy_in_use, StatsSampler};
+use moonisle_win32::notifications::read_windows_notifications;
+use moonisle_win32::osd_suppress::suppress_win10_native_osd;
+use moonisle_win32::util::is_os_dark_mode;
+use moonisle_win32::windows::{get_desktop_icons_visible, is_fullscreen_active};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DismissedNotifs {
+    cleared_before_id: i64,
+    dismissed_ids: HashSet<i64>,
+}
+
+impl DismissedNotifs {
+    fn store_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("MoonIsle")
+            .join("dismissed-notifs.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::store_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let p = Self::store_path();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = std::fs::write(p, json);
+        }
+    }
+
+    fn is_visible(&self, id: i64) -> bool {
+        id > self.cleared_before_id && !self.dismissed_ids.contains(&id)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerCommand {
+    ToggleMute,
+    MediaCmd(&'static str),
+    NudgeLyricOffset(f64),
+    ResetLyricOffset,
+    SuppressOsd(bool),
+    DismissNotif(i64),
+    ClearAllNotifs(i64),
+    UpdateConfig(Box<MacDeskConfig>),
+}
+
+#[derive(Debug, Clone)]
+pub enum WorkerEvent {
+    Snapshot(Box<AppSnapshot>),
+    MediaUpdate(MediaState),
+    CoverReady {
+        url: String,
+        sharp: Arc<IconBitmap>,
+        blur: Arc<IconBitmap>,
+        luma: f32,
+    },
+    VolumeOsd {
+        volume: u8,
+        muted: bool,
+    },
+    BrightnessOsd {
+        brightness: u8,
+    },
+}
+
+pub struct BackgroundRuntime {
+    pub cmd_tx: Sender<WorkerCommand>,
+    pub event_rx: Receiver<WorkerEvent>,
+    stop: Arc<AtomicBool>,
+}
+
+impl BackgroundRuntime {
+    pub fn start(wake_hwnd: isize, wake_msg: u32, initial_cfg: MacDeskConfig) -> Self {
+        let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
+        let (event_tx, event_rx) = unbounded::<WorkerEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let media_audio_only = Arc::new(AtomicBool::new(false));
+        let lyric_offset_ms = Arc::new(AtomicI32::new(0));
+        let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
+        let cfg_shared = Arc::new(Mutex::new(initial_cfg));
+
+        let notify_ui = move || unsafe {
+            if wake_hwnd != 0 {
+                let _ = PostMessageW(
+                    Some(HWND(wake_hwnd as *mut _)),
+                    wake_msg,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        };
+
+        // Thread 0: Real-time CoreAudio Volume Callback (<1ms instant OSD)
+        {
+            let (vtx, vrx) = unbounded::<(u8, bool)>();
+            audio::spawn_volume_callback_thread(vtx, stop.clone());
+            let ev_tx_v = event_tx.clone();
+            let stop_v = stop.clone();
+            let notify_v = notify_ui;
+            std::thread::Builder::new()
+                .name("moonisle-vol".into())
+                .spawn(move || {
+                    while !stop_v.load(Ordering::Relaxed) {
+                        match vrx.recv_timeout(Duration::from_millis(250)) {
+                            Ok((vol, muted)) => {
+                                let _ = ev_tx_v.send(WorkerEvent::VolumeOsd { volume: vol, muted });
+                                notify_v();
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 1: Fast Command Executor
+        {
+            let stop_c = stop.clone();
+            let ev_tx_c = event_tx.clone();
+            let notify_c = notify_ui;
+            let media_audio_only_c = media_audio_only.clone();
+            let lyric_offset_c = lyric_offset_ms.clone();
+            let dismissed_c = dismissed_notifs.clone();
+            let cfg_c = cfg_shared.clone();
+            std::thread::Builder::new()
+                .name("moonisle-cmd".into())
+                .spawn(move || {
+                    while !stop_c.load(Ordering::Relaxed) {
+                        match cmd_rx.recv_timeout(Duration::from_millis(150)) {
+                            Ok(cmd) => match cmd {
+                                WorkerCommand::ToggleMute => {
+                                    let (v, m) = audio::toggle_master_mute();
+                                    let _ = ev_tx_c.send(WorkerEvent::VolumeOsd { volume: v, muted: m });
+                                    notify_c();
+                                }
+                                WorkerCommand::MediaCmd(act) => {
+                                    media::media_control(
+                                        act,
+                                        media_audio_only_c.load(Ordering::Relaxed),
+                                    );
+                                }
+                                WorkerCommand::NudgeLyricOffset(delta_sec) => {
+                                    let delta_ms = (delta_sec * 1000.0).round() as i32;
+                                    let next = (lyric_offset_c.load(Ordering::Relaxed) + delta_ms)
+                                        .clamp(-10_000, 10_000);
+                                    lyric_offset_c.store(next, Ordering::Relaxed);
+                                }
+                                WorkerCommand::ResetLyricOffset => {
+                                    lyric_offset_c.store(0, Ordering::Relaxed);
+                                }
+                                WorkerCommand::SuppressOsd(hide) => {
+                                    suppress_win10_native_osd(hide);
+                                }
+                                WorkerCommand::DismissNotif(id) => {
+                                    let mut d = dismissed_c.lock();
+                                    d.dismissed_ids.insert(id);
+                                    if d.dismissed_ids.len() > 512 {
+                                        d.dismissed_ids.clear();
+                                    }
+                                    d.save();
+                                }
+                                WorkerCommand::ClearAllNotifs(max_id) => {
+                                    let mut d = dismissed_c.lock();
+                                    if max_id > d.cleared_before_id {
+                                        d.cleared_before_id = max_id;
+                                    }
+                                    d.dismissed_ids.clear();
+                                    d.save();
+                                }
+                                WorkerCommand::UpdateConfig(new_cfg) => {
+                                    *cfg_c.lock() = *new_cfg;
+                                }
+                            },
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 2: Dedicated 160ms Media, Lyrics & Album Cover Poller
+        {
+            let stop_m = stop.clone();
+            let ev_tx_m = event_tx.clone();
+            let notify_m = notify_ui;
+            let media_audio_only_m = media_audio_only.clone();
+            let lyric_offset_m = lyric_offset_ms.clone();
+            std::thread::Builder::new()
+                .name("moonisle-media".into())
+                .spawn(move || {
+                    let mut monitor = media::MediaMonitor::with_offset(lyric_offset_m);
+                    let mut last = monitor.query();
+                    let mut fetched_cover = String::new();
+                    let spawn_cover = |url: String, tx: Sender<WorkerEvent>| {
+                        std::thread::Builder::new()
+                            .name("moonisle-cover".into())
+                            .spawn(move || {
+                                if let Some((sharp, blur, luma)) = media::fetch_cover_pair(&url) {
+                                    let _ = tx.send(WorkerEvent::CoverReady {
+                                        url,
+                                        sharp: Arc::new(sharp),
+                                        blur: Arc::new(blur),
+                                        luma,
+                                    });
+                                    notify_m();
+                                }
+                            })
+                            .ok();
+                    };
+                    if !last.cover_url.is_empty() {
+                        fetched_cover = last.cover_url.clone();
+                        spawn_cover(fetched_cover.clone(), ev_tx_m.clone());
+                    }
+                    media_audio_only_m.store(last.audio_only, Ordering::Relaxed);
+                    let _ = ev_tx_m.send(WorkerEvent::MediaUpdate(last.clone()));
+                    notify_m();
+
+                    while !stop_m.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(160));
+                        let cur = monitor.query();
+                        media_audio_only_m.store(cur.audio_only, Ordering::Relaxed);
+                        if !cur.cover_url.is_empty() && cur.cover_url != fetched_cover {
+                            fetched_cover = cur.cover_url.clone();
+                            spawn_cover(fetched_cover.clone(), ev_tx_m.clone());
+                        }
+                        let changed = cur.active != last.active
+                            || cur.playing != last.playing
+                            || cur.title != last.title
+                            || cur.artist != last.artist
+                            || cur.app_name != last.app_name
+                            || cur.dur_sec != last.dur_sec
+                            || cur.audio_only != last.audio_only
+                            || cur.lyric_cur != last.lyric_cur
+                            || cur.lyric_next != last.lyric_next
+                            || cur.cover_url != last.cover_url
+                            || (cur.lyric_offset_sec - last.lyric_offset_sec).abs() > 0.01
+                            || (cur.playing && (cur.lyric_progress - last.lyric_progress).abs() >= 0.025)
+                            || (cur.playing && (cur.pos_sec - last.pos_sec).abs() >= 0.45);
+                        if changed {
+                            last = cur.clone();
+                            let _ = ev_tx_m.send(WorkerEvent::MediaUpdate(cur));
+                            notify_m();
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 3: Ultra-lightweight System / Stats / Privacy / Notif Poller (NO window scan, NO taskbar touch!)
+        {
+            let stop_p = stop.clone();
+            let ev_tx_p = event_tx.clone();
+            let notify_p = notify_ui;
+            let dismissed_p = dismissed_notifs.clone();
+            let cfg_p = cfg_shared.clone();
+            std::thread::Builder::new()
+                .name("moonisle-stats".into())
+                .spawn(move || {
+                    let mut sampler = StatsSampler::default();
+                    let mut cached_brightness = brightness::query_ddc_brightness();
+                    let mut cached_notifs = Vec::new();
+                    let mut cached_ai = collect_local_ai_quota(&cfg_p.lock().ai_quota);
+                    let mut last_slow = Instant::now() - Duration::from_secs(10);
+
+                    while !stop_p.load(Ordering::Relaxed) {
+                        let cfg = cfg_p.lock().clone();
+                        let audio = audio::query_audio_state();
+                        let stats = sampler.sample(cached_brightness);
+                        let privacy = check_privacy_in_use();
+                        let fs_active = is_fullscreen_active();
+
+                        if last_slow.elapsed() >= Duration::from_secs(5) {
+                            last_slow = Instant::now();
+                            let raw_notifs = read_windows_notifications(25);
+                            {
+                                let d = dismissed_p.lock();
+                                cached_notifs = raw_notifs
+                                    .into_iter()
+                                    .filter(|n| d.is_visible(n.id))
+                                    .collect();
+                            }
+                            cached_ai = collect_local_ai_quota(&cfg.ai_quota);
+                            let new_b = brightness::query_ddc_brightness();
+                            if new_b >= 0 && cached_brightness >= 0 && new_b != cached_brightness {
+                                let _ = ev_tx_p.send(WorkerEvent::BrightnessOsd {
+                                    brightness: new_b as u8,
+                                });
+                            }
+                            cached_brightness = new_b;
+                        }
+
+                        let snap = AppSnapshot {
+                            fullscreen_active: fs_active,
+                            audio,
+                            stats,
+                            notifications: cached_notifs.clone(),
+                            ai_quota: cached_ai.clone(),
+                            dark_mode_os: is_os_dark_mode(),
+                            desktop_icons_visible: get_desktop_icons_visible(),
+                            night_shift: cfg.night_shift.enabled,
+                            mic_in_use: privacy.0,
+                            cam_in_use: privacy.1,
+                            ..Default::default()
+                        };
+                        let _ = ev_tx_p.send(WorkerEvent::Snapshot(Box::new(snap)));
+                        notify_p();
+
+                        std::thread::sleep(Duration::from_millis(1200));
+                    }
+                })
+                .ok();
+        }
+
+        Self {
+            cmd_tx,
+            event_rx,
+            stop,
+        }
+    }
+
+    pub fn send(&self, cmd: WorkerCommand) {
+        let _ = self.cmd_tx.send(cmd);
+    }
+}
+
+impl Drop for BackgroundRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/moonisle-core",
+    "crates/moonisle-win32",
+    "crates/moonisle-gfx",
+    "crates/moonisle-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["chanhaiguanwu"]
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+chrono = { version = "0.4", features = ["clock"] }
+dirs = "7"
+windows-core = "0.62"
+windows = "0.62"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

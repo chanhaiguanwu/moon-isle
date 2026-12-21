@@ -1,0 +1,1187 @@
+use crate::actions::AppAction;
+use moonisle_core::config::MacDeskConfig;
+use moonisle_core::dock_metrics::Spring;
+use moonisle_core::island_model::{get_visible_tabs, is_island_visible, resolve_compact_slot};
+use moonisle_core::state::{AppSnapshot, IslandRuntimeState};
+use moonisle_gfx::canvas::{GlassCanvas, RectF};
+use moonisle_gfx::device::{GpuDevice, TextAlign, TextWeight};
+use moonisle_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
+use moonisle_gfx::theme::{Color, Theme};
+use moonisle_gfx::widgets_ui::draw_pill_button;
+use std::path::Path;
+use std::time::Instant;
+
+struct Hit {
+    rect: RectF,
+    action: AppAction,
+}
+
+#[derive(Clone)]
+pub struct IslandOsdBanner {
+    pub label: String,
+    pub pct: u8,
+    pub muted: bool,
+    pub expires_at: Instant,
+}
+
+/// True 180Hz Spring-Morphing Dynamic Island (Split / Below / Notch) with:
+/// Media Player, Pomodoro Focus Timer, Notifications + Mic/Cam Privacy, File Shelf (drag-in & OLE drag-out),
+/// 3x3 Quick Actions Grid, and transient Volume/Brightness OSD takeover!
+pub struct DynamicIslandView {
+    pub win: ComposedWindow,
+    screen_w: i32,
+    w_spring: Spring,
+    h_spring: Spring,
+    pub expanded: bool,
+    pub active_tab: String,
+    pub osd_banner: Option<IslandOsdBanner>,
+    pub timer_running: bool,
+    pub timer_remaining_sec: u32,
+    pub timer_total_sec: u32,
+    pub shelf_files: Vec<String>,
+    pub notif_selected: Option<i64>,
+    notif_scroll_row: usize,
+    notif_max_row: usize,
+    last_timer_tick: Instant,
+    wave_phase: f32,
+    last_wave_tick: Instant,
+    last_topmost_tick: Instant,
+    pill_rect: RectF,
+    hits: Vec<Hit>,
+    tab_hits: Vec<(RectF, String)>,
+    hover_pos: Option<(f32, f32)>,
+    pub dirty: bool,
+}
+
+impl DynamicIslandView {
+    const WIN_W: i32 = 460;
+    const WIN_H_COMPACT: i32 = 42;
+    const WIN_H_EXPANDED: i32 = 256;
+    const WIN_H_EXPANDED_TALL: i32 = 348;
+
+    pub fn new(screen_w: i32) -> anyhow::Result<Self> {
+        let mut win = ComposedWindow::new(
+            "MacDesk Dynamic Island",
+            WindowSpec {
+                x: (screen_w - Self::WIN_W) / 2,
+                y: 2,
+                width: Self::WIN_W,
+                height: Self::WIN_H_COMPACT,
+                topmost: true,
+                no_activate: true,
+                accept_drops: true,
+                desktop_layer: false,
+            },
+        )?;
+        // Start click-through outside the compact pill so top of apps is NEVER blocked!
+        win.set_click_through(true);
+        Ok(Self {
+            win,
+            screen_w,
+            w_spring: Spring::new(148.0, 290.0, 26.0),
+            h_spring: Spring::new(28.0, 290.0, 26.0),
+            expanded: false,
+            active_tab: "media".into(),
+            osd_banner: None,
+            timer_running: false,
+            timer_remaining_sec: 25 * 60,
+            timer_total_sec: 25 * 60,
+            shelf_files: Vec::new(),
+            notif_selected: None,
+            notif_scroll_row: 0,
+            notif_max_row: 0,
+            last_timer_tick: Instant::now(),
+            wave_phase: 0.0,
+            last_wave_tick: Instant::now(),
+            last_topmost_tick: Instant::now(),
+            pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
+            hits: Vec::new(),
+            tab_hits: Vec::new(),
+            hover_pos: None,
+            dirty: true,
+        })
+    }
+
+    pub fn trigger_osd(&mut self, label: &str, pct: u8, muted: bool) {
+        self.osd_banner = Some(IslandOsdBanner {
+            label: label.to_string(),
+            pct,
+            muted,
+            expires_at: Instant::now() + std::time::Duration::from_millis(1750),
+        });
+        self.dirty = true;
+    }
+
+    pub fn update_global_cursor(&mut self, gx: f32, gy: f32) {
+        let scale = self.win.dpi_scale.max(0.5);
+        let win_lx = self.win.x as f32 / scale;
+        let win_ly = self.win.y as f32 / scale;
+        let lx = gx - win_lx;
+        let ly = gy - win_ly;
+        let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly);
+        self.win.set_click_through(!inside);
+    }
+
+    pub fn contains_screen_point(&self, gx_phys: i32, gy_phys: i32) -> bool {
+        let scale = self.win.dpi_scale.max(0.5);
+        let lx = gx_phys as f32 / scale - self.win.x as f32 / scale;
+        let ly = gy_phys as f32 / scale - self.win.y as f32 / scale;
+        self.pill_rect.inset(-4.0, -4.0).contains(lx, ly)
+    }
+
+    pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) -> Option<bool> {
+        let mut tray_click = None;
+        for ev in self.win.drain_events() {
+            match ev {
+                WindowEvent::TrayClick { right } => {
+                    tray_click = Some(right);
+                }
+                WindowEvent::PointerMove { x, y } => {
+                    self.hover_pos = Some((x, y));
+                    self.dirty = true;
+                }
+                WindowEvent::PointerLeave => {
+                    self.hover_pos = None;
+                    self.dirty = true;
+                }
+                WindowEvent::PointerDown {
+                    x,
+                    y,
+                    button: MouseButton::Left,
+                } => {
+                    if !self.pill_rect.contains(x, y) {
+                        if self.expanded {
+                            self.expanded = false;
+                            self.notif_selected = None;
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if !self.expanded {
+                        self.expanded = true;
+                        self.dirty = true;
+                        continue;
+                    }
+                    // Tab switch
+                    if let Some((_, tid)) = self.tab_hits.iter().find(|(r, _)| r.contains(x, y)) {
+                        self.active_tab = tid.clone();
+                        if self.active_tab != "notif" {
+                            self.notif_selected = None;
+                            self.notif_scroll_row = 0;
+                        }
+                        self.dirty = true;
+                        continue;
+                    }
+                    // Interactive button inside expanded island
+                    if let Some(hit) = self.hits.iter().find(|h| h.rect.contains(x, y)) {
+                        actions.push(hit.action.clone());
+                        continue;
+                    }
+                }
+                WindowEvent::PointerDown {
+                    button: MouseButton::Right,
+                    ..
+                } => {
+                    self.expanded = !self.expanded;
+                    if !self.expanded {
+                        self.notif_selected = None;
+                    }
+                    self.dirty = true;
+                }
+                WindowEvent::Wheel { delta, .. } => {
+                    if self.expanded
+                        && self.active_tab == "notif"
+                        && self.notif_selected.is_none()
+                        && delta != 0
+                    {
+                        if delta < 0 && self.notif_scroll_row < self.notif_max_row {
+                            self.notif_scroll_row += 1;
+                            self.dirty = true;
+                        } else if delta > 0 && self.notif_scroll_row > 0 {
+                            self.notif_scroll_row -= 1;
+                            self.dirty = true;
+                        }
+                    }
+                }
+                WindowEvent::DroppedFiles(paths) => {
+                    actions.push(AppAction::IslandShelfAdd(paths));
+                    self.expanded = true;
+                    self.active_tab = "shelf".into();
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+        tray_click
+    }
+
+    pub fn runtime_state(&self, cfg: &MacDeskConfig, snap: &AppSnapshot) -> IslandRuntimeState {
+        IslandRuntimeState {
+            media: snap.media.clone(),
+            timer_running: self.timer_running,
+            timer_remaining_sec: self.timer_remaining_sec,
+            timer_total_sec: self.timer_total_sec,
+            notif_unread: snap.notifications.len(),
+            dnd: cfg.notifications.dnd,
+            keep_awake: snap.keep_awake,
+            night_shift: cfg.night_shift.enabled,
+            desktop_icons_visible: snap.desktop_icons_visible,
+            dark_mode: snap.dark_mode_os,
+            cam_in_use: snap.cam_in_use,
+            mic_in_use: snap.mic_in_use,
+            net_rx_bps: snap.stats.net_rx_bps,
+            shelf_files: self.shelf_files.clone(),
+            note: cfg.island.note.clone(),
+            ai_compact_text: snap.ai_quota.compact_text.clone(),
+            ai_has_data: snap.ai_quota.has_data,
+            ai_is_low: snap.ai_quota.is_low,
+        }
+    }
+
+    pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        let mut animating = false;
+        if let Some(ref osd) = self.osd_banner {
+            if Instant::now() >= osd.expires_at {
+                self.osd_banner = None;
+                self.dirty = true;
+            }
+        }
+        if self.timer_running && self.last_timer_tick.elapsed().as_secs() >= 1 {
+            self.last_timer_tick = Instant::now();
+            if self.timer_remaining_sec > 0 {
+                self.timer_remaining_sec -= 1;
+            } else {
+                self.timer_running = false;
+            }
+            self.dirty = true;
+        }
+
+        let st = self.runtime_state(cfg, snap);
+        let slot = resolve_compact_slot(&cfg.island, &st);
+        // Periodically re-assert TOPMOST without stealing focus so other topmost bars (e.g. MyDockFinder) never cover the island
+        if self.last_topmost_tick.elapsed() >= std::time::Duration::from_millis(900) {
+            self.last_topmost_tick = Instant::now();
+            self.win.bring_to_topmost();
+        }
+        let wave_active = st.media.playing
+            && self.osd_banner.is_none()
+            && ((slot.slot == "media" && !self.expanded)
+                || (self.expanded && self.active_tab == "media"));
+        if wave_active {
+            if self.last_wave_tick.elapsed() >= std::time::Duration::from_millis(75) {
+                let elapsed = self.last_wave_tick.elapsed().as_secs_f32();
+                self.last_wave_tick = Instant::now();
+                self.wave_phase = (self.wave_phase + elapsed * 7.5) % std::f32::consts::TAU;
+                self.dirty = true;
+            }
+        }
+        let detail_open =
+            self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
+        let (target_w, target_h) = if self.expanded {
+            (
+                436.0,
+                if detail_open {
+                    330.0
+                } else if self.active_tab == "media" {
+                    242.0
+                } else {
+                    214.0
+                },
+            )
+        } else if self.osd_banner.is_some() {
+            (256.0, 36.0)
+        } else {
+            (slot.width, 30.0)
+        };
+
+        self.w_spring.set_target(target_w);
+        self.h_spring.set_target(target_h);
+        if self.w_spring.step(dt) {
+            animating = true;
+        }
+        if self.h_spring.step(dt) {
+            animating = true;
+        }
+        if animating {
+            self.dirty = true;
+        }
+        animating
+    }
+
+    pub fn render(
+        &mut self,
+        gpu: &GpuDevice,
+        cfg: &MacDeskConfig,
+        snap: &AppSnapshot,
+        theme: &Theme,
+    ) {
+        if !is_island_visible(&cfg.island) || snap.fullscreen_active {
+            self.win.hide_and_release();
+            return;
+        }
+        if let Some(id) = self.notif_selected {
+            if !snap.notifications.iter().any(|n| n.id == id) {
+                self.notif_selected = None;
+                self.dirty = true;
+            }
+        }
+        let target_y = match cfg.island.placement.as_str() {
+            "below" => 34,
+            "notch" => 0,
+            _ => 2,
+        };
+        let detail_open =
+            self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
+        let need_tall = self.expanded || self.h_spring.value > 38.0;
+        let target_win_h = if detail_open || self.h_spring.value > 248.0 {
+            Self::WIN_H_EXPANDED_TALL
+        } else if need_tall {
+            Self::WIN_H_EXPANDED
+        } else {
+            Self::WIN_H_COMPACT
+        };
+        let phys_w = (Self::WIN_W as f32 * self.win.dpi_scale).round() as i32;
+        self.win.set_bounds(
+            (self.screen_w - phys_w) / 2,
+            target_y,
+            Self::WIN_W,
+            target_win_h,
+        );
+        self.win.show();
+        self.win.bring_to_topmost();
+
+        let st = self.runtime_state(cfg, snap);
+        let slot = resolve_compact_slot(&cfg.island, &st);
+        let tabs = get_visible_tabs(&cfg.island);
+        if !tabs.iter().any(|t| t.id == self.active_tab) {
+            if let Some(first) = tabs.first() {
+                self.active_tab = first.id.clone();
+            }
+        }
+
+        let pw = self.w_spring.value.clamp(120.0, 444.0);
+        let ph = self.h_spring.value.clamp(28.0, 336.0);
+        let px = (Self::WIN_W as f32 - pw) * 0.5;
+        let py = 2.0;
+        let pill = RectF::new(px, py, pw, ph);
+        self.pill_rect = pill;
+
+        let is_expanded = self.expanded && ph > 90.0;
+        let osd_opt = self.osd_banner.clone();
+        let active_tab = self.active_tab.clone();
+        let hover_pos = self.hover_pos;
+        let wave_phase = self.wave_phase;
+        let notif_selected = self.notif_selected;
+        let notif_max_row = snap.notifications.len().saturating_sub(3);
+        let notif_scroll_row = self.notif_scroll_row.min(notif_max_row);
+        self.notif_scroll_row = notif_scroll_row;
+        self.notif_max_row = notif_max_row;
+        let mut hits = Vec::new();
+        let mut tab_hits = Vec::new();
+
+        let sharp_cover = if !st.media.cover_url.is_empty() {
+            gpu.get_cached_bitmap(&format!("cover:sharp:{}", st.media.cover_url))
+        } else {
+            None
+        };
+        let blur_cover = if !st.media.cover_url.is_empty() {
+            gpu.get_cached_bitmap(&format!("cover:blur:{}", st.media.cover_url))
+        } else {
+            None
+        };
+        let cover_luma = st.media.cover_luma;
+        let master_muted = snap.audio.muted;
+
+        let _ = self.win.render(gpu, |c: &mut GlassCanvas<'_>| {
+            let moon = Color::rgb_u8(242, 232, 208, 1.0);
+            let moon_lit = Color::rgb_u8(251, 243, 223, 1.0);
+            let moon_dim = Color::rgb_u8(242, 232, 208, 0.38);
+            let slate_sub = Color::rgb_u8(169, 179, 198, 1.0);
+            let slate_dim = Color::rgb_u8(163, 173, 192, 1.0);
+            let ink_dark = Color::rgb_u8(20, 27, 43, 1.0);
+
+            let radius = if is_expanded { 30.0 } else { ph * 0.5 };
+            // Soft drop shadow
+            c.fill_rounded_rect(
+                RectF::new(pill.x - 2.0, pill.y + 4.0, pill.w + 4.0, pill.h + 2.0),
+                radius + 2.0,
+                Color::rgba(0.0, 0.0, 0.0, 0.44),
+            );
+
+            let is_media_expanded = is_expanded && active_tab == "media";
+            if is_media_expanded {
+                // Full-bleed blurred album cover backdrop (or moonlit mountain gradient fallback)
+                c.fill_rounded_rect(pill, radius, Color::rgb_u8(13, 16, 26, 0.98));
+                if let Some(ref blur_bmp) = blur_cover {
+                    c.fill_rounded_bitmap_cover(pill, radius, blur_bmp);
+                } else {
+                    c.fill_gradient_rounded_rect(
+                        pill,
+                        radius,
+                        Color::rgb_u8(17, 26, 45, 0.98),
+                        Color::rgb_u8(26, 39, 64, 0.98),
+                    );
+                    c.fill_circle(pill.right() - 82.0, pill.y + 88.0, 68.0, Color::rgb_u8(246, 227, 180, 0.16));
+                    c.fill_circle(pill.right() - 82.0, pill.y + 88.0, 24.0, Color::rgb_u8(247, 236, 208, 0.28));
+                }
+                // Adaptive scrim darkening: bright covers automatically receive deeper scrim so moon-white serif stays crisp
+                let extra = ((cover_luma - 0.32).max(0.0) * 0.45).min(0.28);
+                c.fill_horizontal_gradient_rounded_rect(
+                    pill,
+                    radius,
+                    Color::rgb_u8(8, 12, 21, (0.80 + extra * 0.45).min(0.94)),
+                    Color::rgb_u8(8, 12, 21, (0.14 + extra * 0.70).min(0.56)),
+                );
+                c.fill_gradient_rounded_rect(
+                    pill,
+                    radius,
+                    Color::rgb_u8(8, 12, 21, (0.16 + extra * 0.45).min(0.45)),
+                    Color::rgb_u8(8, 12, 21, (0.88 + extra * 0.25).min(0.96)),
+                );
+                // Top specular rim + inner hairline border
+                c.draw_line(
+                    pill.x + radius,
+                    pill.y + 1.0,
+                    pill.right() - radius,
+                    pill.y + 1.0,
+                    Color::rgba(1.0, 1.0, 1.0, 0.24),
+                    1.0,
+                );
+                c.stroke_rounded_rect(
+                    pill.inset(0.5, 0.5),
+                    radius,
+                    Color::rgba(1.0, 1.0, 1.0, 0.11),
+                    1.0,
+                );
+            } else {
+                c.fill_rounded_rect(pill, radius, theme.island_bg);
+                c.stroke_rounded_rect(pill.inset(0.5, 0.5), radius, theme.island_border, 1.0);
+            }
+
+            let white = Color::rgba(0.98, 0.98, 1.0, 0.96);
+            let muted = Color::rgba(0.86, 0.88, 0.94, 0.68);
+
+            if !is_expanded {
+                if let Some(osd) = osd_opt {
+                    c.draw_text(
+                        &osd.label,
+                        RectF::new(pill.x + 14.0, pill.y, 64.0, pill.h),
+                        11.5,
+                        TextWeight::SemiBold,
+                        white,
+                        TextAlign::Left,
+                    );
+                    let bar = RectF::new(pill.x + 82.0, pill.cy() - 3.0, pill.w - 134.0, 6.0);
+                    c.fill_rounded_rect(bar, 3.0, Color::rgba(1.0, 1.0, 1.0, 0.22));
+                    let fill_col = if osd.muted { theme.danger } else { moon };
+                    c.fill_rounded_rect(
+                        RectF::new(bar.x, bar.y, bar.w * (osd.pct as f32 / 100.0), bar.h),
+                        3.0,
+                        fill_col,
+                    );
+                    let pct_str = if osd.muted {
+                        "静音".to_string()
+                    } else {
+                        format!("{}%", osd.pct)
+                    };
+                    c.draw_text(
+                        &pct_str,
+                        RectF::new(pill.right() - 46.0, pill.y, 36.0, pill.h),
+                        11.0,
+                        TextWeight::Bold,
+                        white,
+                        TextAlign::Right,
+                    );
+                } else {
+                    // Compact slot with unified moon-white equalizer & 1.6px progress hairline
+                    let text_left = if slot.slot == "media" && st.media.playing {
+                        let base_x = pill.x + 13.0;
+                        let cy = pill.cy();
+                        for i in 0..4 {
+                            let phase = wave_phase + i as f32 * 1.45;
+                            let h = 4.0 + ((phase.sin() * 0.5 + 0.5) * 9.0);
+                            c.fill_rounded_rect(
+                                RectF::new(base_x + i as f32 * 4.2, cy - h * 0.5, 2.2, h),
+                                1.1,
+                                moon,
+                            );
+                        }
+                        34.0
+                    } else {
+                        let dot_col = if slot.is_alert {
+                            theme.warn
+                        } else if slot.slot == "media" {
+                            moon.with_alpha(0.7)
+                        } else if slot.slot == "timer" {
+                            theme.accent
+                        } else {
+                            Color::rgba(1.0, 1.0, 1.0, 0.35)
+                        };
+                        c.fill_circle(pill.x + 16.0, pill.cy(), 3.6, dot_col);
+                        26.0
+                    };
+                    let text = if slot.badge_text.is_empty() {
+                        "MacDesk".to_string()
+                    } else {
+                        slot.badge_text.clone()
+                    };
+                    if slot.slot == "media" {
+                        c.draw_serif_text(
+                            &text,
+                            RectF::new(
+                                pill.x + text_left,
+                                pill.y,
+                                (pill.w - text_left - 14.0).max(40.0),
+                                pill.h,
+                            ),
+                            12.5,
+                            TextWeight::SemiBold,
+                            moon_lit,
+                            TextAlign::Center,
+                        );
+                    } else {
+                        c.draw_text(
+                            &text,
+                            RectF::new(
+                                pill.x + text_left,
+                                pill.y,
+                                (pill.w - text_left - 14.0).max(40.0),
+                                pill.h,
+                            ),
+                            12.0,
+                            TextWeight::Medium,
+                            white,
+                            TextAlign::Center,
+                        );
+                    }
+                    if slot.slot == "media" && st.media.dur_sec > 1.0 {
+                        let ratio = (st.media.pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32;
+                        let track_w = (pill.w - 36.0).max(20.0);
+                        let track_x = pill.x + 18.0;
+                        let track_y = pill.bottom() - 2.4;
+                        c.fill_rounded_rect(
+                            RectF::new(track_x, track_y, track_w, 1.5),
+                            0.75,
+                            Color::rgba(1.0, 1.0, 1.0, 0.12),
+                        );
+                        c.fill_rounded_rect(
+                            RectF::new(track_x, track_y, track_w * ratio, 1.5),
+                            0.75,
+                            moon.with_alpha(0.85),
+                        );
+                    }
+                }
+                return;
+            }
+
+            // ---- Expanded Media (Moonlit Vinyl Liner-Notes Layout — merged top row, zero wasted height!) ----
+            if active_tab == "media" {
+                let pad_x = 18.0;
+                let pad_top = 16.0;
+                let inner_x = pill.x + pad_x;
+                let inner_w = pill.w - pad_x * 2.0;
+
+                // Row 1: 56x56 Cover + Serif Title/Artist + 28x28 Icon Tabs + 4-bar Moon-White Equalizer
+                let art = RectF::new(inner_x, pill.y + pad_top, 56.0, 56.0);
+                if let Some(ref bmp) = sharp_cover {
+                    c.fill_rounded_bitmap_cover(art, 10.0, bmp);
+                } else {
+                    c.fill_gradient_rounded_rect(
+                        art,
+                        10.0,
+                        Color::rgb_u8(38, 54, 82, 0.96),
+                        Color::rgb_u8(16, 24, 42, 0.98),
+                    );
+                    c.fill_circle(art.cx() + 8.0, art.cy() - 8.0, 11.0, moon.with_alpha(0.75));
+                }
+                c.stroke_rounded_rect(art, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.18), 1.0);
+
+                // Right-aligned equalizer (4 bars) + icon tabs (28x28 each)
+                let eq_w = 22.0;
+                let eq_x = pill.right() - pad_x - eq_w;
+                let eq_cy = pill.y + pad_top + 14.0;
+                for i in 0..4 {
+                    let h = if st.media.playing {
+                        let phase = wave_phase + i as f32 * 1.35;
+                        4.0 + ((phase.sin() * 0.5 + 0.5) * 11.0)
+                    } else {
+                        3.5
+                    };
+                    c.fill_rounded_rect(
+                        RectF::new(eq_x + i as f32 * 5.2, eq_cy - h * 0.5, 2.2, h),
+                        1.1,
+                        moon,
+                    );
+                }
+
+                let shown_tabs: Vec<_> = tabs.iter().take(5).collect();
+                let tabs_total_w = shown_tabs.len() as f32 * 28.0;
+                let mut tx = eq_x - 8.0 - tabs_total_w;
+                for t in &shown_tabs {
+                    let tr = RectF::new(tx, pill.y + pad_top, 28.0, 28.0);
+                    let active = t.id == active_tab;
+                    let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
+                    if active {
+                        c.fill_rounded_rect(tr, 14.0, moon.with_alpha(0.15));
+                    } else if hov {
+                        c.fill_rounded_rect(tr, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                    }
+                    c.draw_island_tab_icon(
+                        &t.id,
+                        tr,
+                        if active { moon } else { slate_dim },
+                    );
+                    tab_hits.push((tr, t.id.clone()));
+                    tx += 28.0;
+                }
+
+                // Title (Noto Serif SC 16px Bold) & Artist (12px slate) between cover and tabs
+                let meta_x = art.right() + 12.0;
+                let meta_w = (eq_x - 8.0 - tabs_total_w - meta_x - 6.0).max(60.0);
+                let title = if st.media.title.is_empty() {
+                    "当前无媒体播放"
+                } else {
+                    &st.media.title
+                };
+                let artist = if st.media.artist.is_empty() {
+                    if st.media.app_name.is_empty() {
+                        "等待音频同步"
+                    } else {
+                        &st.media.app_name
+                    }
+                } else {
+                    &st.media.artist
+                };
+                c.draw_serif_text(
+                    title,
+                    RectF::new(meta_x, art.y + 6.0, meta_w, 24.0),
+                    16.0,
+                    TextWeight::Bold,
+                    white,
+                    TextAlign::Left,
+                );
+                c.draw_text(
+                    artist,
+                    RectF::new(meta_x, art.y + 31.0, meta_w, 18.0),
+                    12.0,
+                    TextWeight::Normal,
+                    slate_sub,
+                    TextAlign::Left,
+                );
+
+                // Row 2: Frameless 22px Serif Karaoke Lyric + 13px Next Line
+                let lyric_y = pill.y + 92.0;
+                let cur_lyric = if !st.media.lyric_cur.is_empty() {
+                    st.media.lyric_cur.as_str()
+                } else if st.media.active {
+                    title
+                } else {
+                    "打开波点音乐开始播放"
+                };
+                c.draw_serif_text_karaoke(
+                    cur_lyric,
+                    RectF::new(inner_x, lyric_y, inner_w, 34.0),
+                    22.0,
+                    TextWeight::Bold,
+                    moon_dim,
+                    moon_lit,
+                    if st.media.lyric_cur.is_empty() {
+                        1.0
+                    } else {
+                        st.media.lyric_progress
+                    },
+                );
+                let next_lyric = if !st.media.lyric_next.is_empty() {
+                    st.media.lyric_next.as_str()
+                } else if st.media.lyric_offset_sec.abs() > 0.05 {
+                    ""
+                } else {
+                    ""
+                };
+                if !next_lyric.is_empty() {
+                    c.draw_serif_text(
+                        next_lyric,
+                        RectF::new(inner_x, lyric_y + 35.0, inner_w, 22.0),
+                        13.0,
+                        TextWeight::Normal,
+                        slate_dim,
+                        TextAlign::Left,
+                    );
+                }
+
+                // Row 3: 2px Hairline Progress Bar + mm:ss timestamps
+                let pbar_row_y = pill.bottom() - 68.0;
+                let fmt_ms = |secs: f64| -> String {
+                    let s = secs.max(0.0).floor() as u64;
+                    format!("{}:{:02}", s / 60, s % 60)
+                };
+                let pos_str = fmt_ms(st.media.pos_sec);
+                let dur_str = fmt_ms(st.media.dur_sec);
+                c.draw_text(
+                    &pos_str,
+                    RectF::new(inner_x, pbar_row_y, 34.0, 16.0),
+                    11.0,
+                    TextWeight::Normal,
+                    slate_dim,
+                    TextAlign::Left,
+                );
+                c.draw_text(
+                    &dur_str,
+                    RectF::new(inner_x + inner_w - 34.0, pbar_row_y, 34.0, 16.0),
+                    11.0,
+                    TextWeight::Normal,
+                    slate_dim,
+                    TextAlign::Right,
+                );
+                let ratio = if st.media.dur_sec > 1.0 {
+                    (st.media.pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let pbar = RectF::new(inner_x + 40.0, pbar_row_y + 7.0, inner_w - 80.0, 2.0);
+                c.fill_rounded_rect(pbar, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+                c.fill_rounded_rect(
+                    RectF::new(pbar.x, pbar.y, pbar.w * ratio, pbar.h),
+                    1.0,
+                    moon,
+                );
+
+                // Row 4: Three-column Controls (Left: -0.5/+0.5, Center: Prev / 38px Solid Moon Play / Next, Right: Mute)
+                let ctrl_cy = pill.bottom() - 29.0;
+                let nud_minus = RectF::new(inner_x, ctrl_cy - 16.0, 40.0, 32.0);
+                let nud_plus = RectF::new(inner_x + 40.0, ctrl_cy - 16.0, 40.0, 32.0);
+                for (r, lbl, delta) in [(nud_minus, "−0.5", -0.5), (nud_plus, "+0.5", 0.5)] {
+                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                    if hov {
+                        c.fill_rounded_rect(r.inset(2.0, 4.0), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
+                    }
+                    c.draw_text(
+                        lbl,
+                        r,
+                        12.0,
+                        TextWeight::Medium,
+                        if hov { moon } else { Color::rgb_u8(154, 164, 184, 1.0) },
+                        TextAlign::Center,
+                    );
+                    hits.push(Hit {
+                        rect: r,
+                        action: AppAction::LyricOffsetNudge(delta),
+                    });
+                }
+
+                let cx = pill.cx();
+                let prev_r = RectF::new(cx - 72.0, ctrl_cy - 18.0, 40.0, 36.0);
+                let play_r = RectF::new(cx - 19.0, ctrl_cy - 19.0, 38.0, 38.0);
+                let next_r = RectF::new(cx + 32.0, ctrl_cy - 18.0, 40.0, 36.0);
+
+                for (r, kind, act) in [(prev_r, "prev", "prev"), (next_r, "next", "next")] {
+                    let hov = hover_pos.is_some_and(|(hx, hy)| r.contains(hx, hy));
+                    if hov {
+                        c.fill_rounded_rect(r, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
+                    }
+                    c.draw_transport_icon(kind, r, white);
+                    hits.push(Hit {
+                        rect: r,
+                        action: AppAction::MediaControl(act),
+                    });
+                }
+
+                // Sole solid circle: 38x38 moon-white Play/Pause button
+                let play_hov = hover_pos.is_some_and(|(hx, hy)| play_r.contains(hx, hy));
+                c.fill_rounded_rect(
+                    play_r,
+                    19.0,
+                    if play_hov { moon_lit } else { moon },
+                );
+                c.draw_transport_icon(
+                    if st.media.playing { "pause" } else { "play" },
+                    play_r,
+                    ink_dark,
+                );
+                hits.push(Hit {
+                    rect: play_r,
+                    action: AppAction::MediaControl("toggle"),
+                });
+
+                // Right column: Mute / Volume toggle (keeps 3-column symmetry + practical control)
+                let mute_r = RectF::new(inner_x + inner_w - 40.0, ctrl_cy - 18.0, 40.0, 36.0);
+                let mute_hov = hover_pos.is_some_and(|(hx, hy)| mute_r.contains(hx, hy));
+                if mute_hov {
+                    c.fill_rounded_rect(mute_r, 18.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
+                }
+                c.draw_transport_icon(
+                    if master_muted { "muted" } else { "volume" },
+                    mute_r,
+                    if master_muted { moon } else { white.with_alpha(0.88) },
+                );
+                hits.push(Hit {
+                    rect: mute_r,
+                    action: AppAction::ToggleMasterMute,
+                });
+                return;
+            }
+
+            // ---- Expanded Multi-Tab Panel (non-media tabs) ----
+            let tab_y = pill.y + 12.0;
+            let mut tx = pill.x + 14.0;
+            for t in &tabs {
+                let tw = (t.label.chars().count() as f32 * 13.0 + 22.0).clamp(54.0, 84.0);
+                let tr = RectF::new(tx, tab_y, tw, 24.0);
+                let active = t.id == active_tab;
+                let hov = hover_pos.is_some_and(|(hx, hy)| tr.contains(hx, hy));
+                let bg = if active {
+                    moon.with_alpha(0.18)
+                } else if hov {
+                    Color::rgba(1.0, 1.0, 1.0, 0.10)
+                } else {
+                    Color::rgba(0.0, 0.0, 0.0, 0.0)
+                };
+                c.fill_rounded_rect(tr, 12.0, bg);
+                c.draw_text(
+                    &t.label,
+                    tr,
+                    11.5,
+                    if active { TextWeight::SemiBold } else { TextWeight::Normal },
+                    if active { moon } else { muted },
+                    TextAlign::Center,
+                );
+                tab_hits.push((tr, t.id.clone()));
+                tx += tw + 6.0;
+            }
+
+            let body = RectF::new(pill.x + 16.0, pill.y + 44.0, pill.w - 32.0, pill.h - 58.0);
+            match active_tab.as_str() {
+                "media" => {}
+                "focus" => {
+                    let mins = self.timer_remaining_sec / 60;
+                    let secs = self.timer_remaining_sec % 60;
+                    let prog = if self.timer_total_sec > 0 {
+                        1.0 - (self.timer_remaining_sec as f32 / self.timer_total_sec as f32)
+                    } else {
+                        0.0
+                    };
+                    c.draw_arc_ring(
+                        body.x + 52.0,
+                        body.cy() - 4.0,
+                        38.0,
+                        6.0,
+                        prog,
+                        Color::rgba(1.0, 1.0, 1.0, 0.16),
+                        theme.accent,
+                    );
+                    c.draw_text(
+                        &format!("{mins:02}:{secs:02}"),
+                        RectF::new(body.x + 12.0, body.cy() - 16.0, 80.0, 24.0),
+                        16.0,
+                        TextWeight::Bold,
+                        white,
+                        TextAlign::Center,
+                    );
+
+                    let b1 = RectF::new(body.x + 114.0, body.y + 12.0, 96.0, 32.0);
+                    let b2 = RectF::new(body.x + 220.0, body.y + 12.0, 74.0, 32.0);
+                    let b3 = RectF::new(body.x + 302.0, body.y + 12.0, 74.0, 32.0);
+                    let dark_t = Theme::DARK;
+                    draw_pill_button(
+                        c,
+                        b1,
+                        if self.timer_running { "暂停专注" } else { "开始专注" },
+                        self.timer_running,
+                        hover_pos.is_some_and(|(x, y)| b1.contains(x, y)),
+                        &dark_t,
+                    );
+                    draw_pill_button(
+                        c,
+                        b2,
+                        "25 分钟",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| b2.contains(x, y)),
+                        &dark_t,
+                    );
+                    draw_pill_button(
+                        c,
+                        b3,
+                        "5 分钟",
+                        false,
+                        hover_pos.is_some_and(|(x, y)| b3.contains(x, y)),
+                        &dark_t,
+                    );
+                    hits.push(Hit { rect: b1, action: AppAction::IslandTimerToggle });
+                    hits.push(Hit { rect: b2, action: AppAction::IslandTimerReset(25 * 60) });
+                    hits.push(Hit { rect: b3, action: AppAction::IslandTimerReset(5 * 60) });
+
+                    // Quick note display
+                    let note_r = RectF::new(body.x + 114.0, body.y + 56.0, body.w - 118.0, 76.0);
+                    c.fill_rounded_rect(note_r, 12.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+                    let note_txt = if cfg.island.note.is_empty() {
+                        "专注番茄钟 · 原生 GPU 计时"
+                    } else {
+                        &cfg.island.note
+                    };
+                    c.draw_text_ex(
+                        note_txt,
+                        note_r.inset(10.0, 8.0),
+                        12.0,
+                        TextWeight::Normal,
+                        muted,
+                        TextAlign::Left,
+                        true,
+                        false,
+                    );
+                }
+                "shelf" => {
+                    if self.shelf_files.is_empty() {
+                        let drop_r = body.inset(4.0, 8.0);
+                        c.stroke_rounded_rect(drop_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.24), 1.2);
+                        c.draw_text(
+                            "将任意文件拖放到此处暂存\n点击文件即可直接拖出到微信 / QQ / 桌面",
+                            drop_r,
+                            12.5,
+                            TextWeight::Medium,
+                            muted,
+                            TextAlign::Center,
+                        );
+                    } else {
+                        for (idx, path) in self.shelf_files.iter().take(4).enumerate() {
+                            let row = RectF::new(body.x, body.y + idx as f32 * 30.0, body.w - 52.0, 26.0);
+                            let del = RectF::new(body.right() - 46.0, row.y, 44.0, 26.0);
+                            let name = Path::new(path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(path);
+                            c.fill_rounded_rect(row, 8.0, Color::rgba(1.0, 1.0, 1.0, 0.10));
+                            c.draw_text(
+                                &format!("📄 {name}（按住拖出）"),
+                                row.inset(8.0, 0.0),
+                                11.5,
+                                TextWeight::Medium,
+                                white,
+                                TextAlign::Left,
+                            );
+                            c.fill_rounded_rect(del, 8.0, theme.danger.with_alpha(0.28));
+                            c.draw_text("移除", del, 11.0, TextWeight::Medium, white, TextAlign::Center);
+                            hits.push(Hit {
+                                rect: row,
+                                action: AppAction::IslandShelfDragOut(path.clone()),
+                            });
+                            hits.push(Hit {
+                                rect: del,
+                                action: AppAction::IslandShelfRemove(idx),
+                            });
+                        }
+                        let clr = RectF::new(body.right() - 68.0, body.bottom() - 22.0, 68.0, 22.0);
+                        draw_pill_button(c, clr, "清空暂存", false, false, &Theme::DARK);
+                        hits.push(Hit { rect: clr, action: AppAction::IslandShelfClear });
+                    }
+                }
+                "notif" => {
+                    let selected = notif_selected.and_then(|id| {
+                        snap.notifications.iter().find(|n| n.id == id)
+                    });
+                    if let Some(n) = selected {
+                        let back_btn = RectF::new(body.x, body.y, 56.0, 22.0);
+                        let back_hov =
+                            hover_pos.is_some_and(|(hx, hy)| back_btn.contains(hx, hy));
+                        draw_pill_button(c, back_btn, "‹ 返回", false, back_hov, &Theme::DARK);
+                        hits.push(Hit {
+                            rect: back_btn,
+                            action: AppAction::NotifCloseDetail,
+                        });
+                        c.draw_text_ex(
+                            &n.app_name,
+                            RectF::new(body.x + 64.0, body.y, body.w - 160.0, 22.0),
+                            11.5,
+                            TextWeight::Medium,
+                            muted,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        c.draw_text_ex(
+                            &format_notif_time(n.timestamp_sec),
+                            RectF::new(body.right() - 92.0, body.y, 92.0, 22.0),
+                            11.0,
+                            TextWeight::Normal,
+                            muted,
+                            TextAlign::Right,
+                            false,
+                            true,
+                        );
+                        c.draw_text_ex(
+                            &n.title,
+                            RectF::new(body.x, body.y + 30.0, body.w, 22.0),
+                            14.0,
+                            TextWeight::SemiBold,
+                            white,
+                            TextAlign::Left,
+                            false,
+                            true,
+                        );
+                        if !n.body.is_empty() {
+                            c.draw_text_ex(
+                                &n.body,
+                                RectF::new(body.x, body.y + 56.0, body.w, body.h - 90.0),
+                                12.0,
+                                TextWeight::Normal,
+                                Color::rgba(0.92, 0.94, 0.99, 0.86),
+                                TextAlign::Left,
+                                true,
+                                false,
+                            );
+                        }
+                        let del_btn = RectF::new(body.x, body.bottom() - 26.0, 62.0, 24.0);
+                        let open_btn =
+                            RectF::new(body.right() - 88.0, body.bottom() - 26.0, 88.0, 24.0);
+                        let del_hov =
+                            hover_pos.is_some_and(|(hx, hy)| del_btn.contains(hx, hy));
+                        let open_hov =
+                            hover_pos.is_some_and(|(hx, hy)| open_btn.contains(hx, hy));
+                        draw_pill_button(c, del_btn, "删除", false, del_hov, &Theme::DARK);
+                        draw_pill_button(c, open_btn, "打开", true, open_hov, &Theme::DARK);
+                        hits.push(Hit {
+                            rect: del_btn,
+                            action: AppAction::NotifDismiss(n.id),
+                        });
+                        hits.push(Hit {
+                            rect: open_btn,
+                            action: AppAction::NotifOpen(n.id),
+                        });
+                    } else {
+                        let hdr = RectF::new(body.x, body.y, body.w, 24.0);
+                        let priv_str = match (st.cam_in_use, st.mic_in_use) {
+                            (true, true) => "摄像头 & 麦克风使用中",
+                            (true, false) => "摄像头使用中",
+                            (false, true) => "麦克风使用中",
+                            _ => "隐私传感器空闲",
+                        };
+                        c.draw_text(priv_str, hdr, 11.5, TextWeight::Medium, muted, TextAlign::Left);
+                        let clr_btn = RectF::new(body.right() - 134.0, body.y, 50.0, 22.0);
+                        let dnd_btn = RectF::new(body.right() - 78.0, body.y, 78.0, 22.0);
+                        if !snap.notifications.is_empty() {
+                            draw_pill_button(c, clr_btn, "清空", false, false, &Theme::DARK);
+                            hits.push(Hit { rect: clr_btn, action: AppAction::NotifClearAll });
+                        }
+                        draw_pill_button(c, dnd_btn, if st.dnd { "勿扰已开" } else { "开启勿扰" }, st.dnd, false, &Theme::DARK);
+                        hits.push(Hit { rect: dnd_btn, action: AppAction::ToggleDnd });
+
+                        if snap.notifications.is_empty() {
+                            c.draw_text(
+                                "暂无新系统通知",
+                                RectF::new(body.x, body.y + 42.0, body.w, 40.0),
+                                13.0,
+                                TextWeight::Normal,
+                                muted,
+                                TextAlign::Center,
+                            );
+                        } else {
+                            let list_top = body.y + 30.0;
+                            for (idx, n) in snap
+                                .notifications
+                                .iter()
+                                .skip(notif_scroll_row)
+                                .take(3)
+                                .enumerate()
+                            {
+                                let row = RectF::new(body.x, list_top + idx as f32 * 40.0, body.w, 36.0);
+                                let hov = hover_pos
+                                    .is_some_and(|(hx, hy)| row.contains(hx, hy));
+                                c.fill_rounded_rect(
+                                    row,
+                                    9.0,
+                                    Color::rgba(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 }),
+                                );
+                                c.draw_text_ex(
+                                    &format!("{} · {}", n.app_name, n.title),
+                                    RectF::new(row.x + 10.0, row.y + 2.0, row.w - 44.0, 16.0),
+                                    11.4,
+                                    TextWeight::SemiBold,
+                                    white,
+                                    TextAlign::Left,
+                                    false,
+                                    true,
+                                );
+                                if !n.body.is_empty() {
+                                    c.draw_text_ex(
+                                        &n.body,
+                                        RectF::new(row.x + 10.0, row.y + 18.0, row.w - 44.0, 16.0),
+                                        10.6,
+                                        TextWeight::Normal,
+                                        muted,
+                                        TextAlign::Left,
+                                        false,
+                                        true,
+                                    );
+                                }
+                                let xb = RectF::new(row.right() - 24.0, row.cy() - 9.0, 18.0, 18.0);
+                                c.fill_circle(xb.cx(), xb.cy(), 8.0, Color::rgba(1.0, 1.0, 1.0, 0.14));
+                                c.draw_text("×", xb, 11.0, TextWeight::Bold, white, TextAlign::Center);
+                                hits.push(Hit {
+                                    rect: RectF::new(row.x, row.y, row.w - 32.0, row.h),
+                                    action: AppAction::NotifSelect(n.id),
+                                });
+                                hits.push(Hit { rect: xb.inset(-3.0, -3.0), action: AppAction::NotifDismiss(n.id) });
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Quick actions 3x3 grid
+                    let actions_grid: &[(&str, bool, AppAction)] = &[
+                        ("启动台", false, AppAction::ToggleLaunchpad),
+                        ("台前调度", false, AppAction::ToggleStageWall),
+                        ("屏幕取色", false, AppAction::StartColorPicker),
+                        ("屏幕常亮", st.keep_awake, AppAction::ToggleKeepAwake),
+                        ("护眼夜览", st.night_shift, AppAction::ToggleNightShift),
+                        ("勿扰模式", st.dnd, AppAction::ToggleDnd),
+                        ("桌面图标", st.desktop_icons_visible, AppAction::ToggleDesktopIcons),
+                        ("切换深浅", st.dark_mode, AppAction::ToggleDarkMode),
+                        ("锁定屏幕", false, AppAction::PowerAction("lock")),
+                    ];
+                    let cols = 3;
+                    let gap = 8.0;
+                    let cw = (body.w - gap * 2.0) / 3.0;
+                    let ch = 36.0;
+                    let dark_t = Theme::DARK;
+                    for (idx, (lbl, act_on, action)) in actions_grid.iter().enumerate() {
+                        let r = idx / cols;
+                        let col = idx % cols;
+                        let rect = RectF::new(
+                            body.x + col as f32 * (cw + gap),
+                            body.y + 8.0 + r as f32 * (ch + gap),
+                            cw,
+                            ch,
+                        );
+                        let hov = hover_pos.is_some_and(|(x, y)| rect.contains(x, y));
+                        draw_pill_button(c, rect, lbl, *act_on, hov, &dark_t);
+                        hits.push(Hit {
+                            rect,
+                            action: action.clone(),
+                        });
+                    }
+                }
+            }
+        });
+
+        self.hits = hits;
+        self.tab_hits = tab_hits;
+        self.dirty = false;
+    }
+}
+
+fn format_notif_time(ts: i64) -> String {
+    let diff = (chrono::Local::now().timestamp() - ts).max(0);
+    if diff < 60 {
+        "刚刚".into()
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        use chrono::TimeZone;
+        chrono::Local
+            .timestamp_opt(ts, 0)
+            .single()
+            .map(|t| t.format("%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+    }
+}
