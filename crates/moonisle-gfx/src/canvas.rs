@@ -722,6 +722,36 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Draws the short organic connector between the pill and its activity bubble.
+    pub fn fill_liquid_neck(&self, left: f32, right: f32, cy: f32, half_height: f32, color: Color) {
+        if right <= left || half_height <= 0.25 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            let y0 = cy - half_height;
+            let y1 = cy + half_height;
+            sink.BeginFigure(Vector2 { X: left, Y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: left + (right - left) * 0.45, Y: y0 },
+                point2: Vector2 { X: right - (right - left) * 0.35, Y: cy - half_height * 0.45 },
+                point3: Vector2 { X: right, Y: cy - half_height * 0.38 },
+            });
+            sink.AddLine(Vector2 { X: right, Y: cy + half_height * 0.38 });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: right - (right - left) * 0.35, Y: cy + half_height * 0.45 },
+                point2: Vector2 { X: left + (right - left) * 0.45, Y: y1 },
+                point3: Vector2 { X: left, Y: y1 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.set_solid(color);
+                self.ctx.FillGeometry(&geo, self.solid_brush, None);
+            }
+        }
+    }
+
     /// Clean vector icons for Dynamic Island icon-only tabs (28x28 hit area, 15px glyph).
     pub fn draw_island_tab_icon(&self, tab_id: &str, r: RectF, color: Color) {
         let cx = r.cx();
