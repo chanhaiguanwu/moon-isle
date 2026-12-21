@@ -365,13 +365,33 @@ fn main() -> Result<()> {
         for act in actions.drain(..) {
             match act {
                 AppAction::IslandTimerToggle => {
-                    island.timer_running = !island.timer_running;
+                    if !island.timer_active {
+                        if island.timer_remaining_sec == 0 {
+                            island.timer_total_sec = 25 * 60;
+                            island.timer_remaining_sec = island.timer_total_sec;
+                        }
+                        island.timer_active = true;
+                        island.timer_running = true;
+                        island.last_timer_tick = Instant::now();
+                    } else {
+                        island.timer_running = !island.timer_running;
+                    }
                     island.dirty = true;
                 }
                 AppAction::IslandTimerReset(sec) => {
                     island.timer_total_sec = sec;
                     island.timer_remaining_sec = sec;
+                    island.timer_active = true;
                     island.timer_running = true;
+                    island.last_timer_tick = Instant::now();
+                    island.dirty = true;
+                }
+                AppAction::IslandTimerCancel => {
+                    island.timer_running = false;
+                    island.timer_active = false;
+                    island.timer_remaining_sec = 0;
+                    island.timer_total_sec = 0;
+                    island.last_timer_tick = Instant::now();
                     island.dirty = true;
                 }
                 AppAction::IslandShelfAdd(paths) => {
