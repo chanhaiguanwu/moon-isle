@@ -82,8 +82,8 @@ impl DynamicIslandView {
         Ok(Self {
             win,
             screen_w,
-            w_spring: Spring::new(148.0, 290.0, 26.0),
-            h_spring: Spring::new(28.0, 290.0, 26.0),
+            w_spring: Spring::new(77.0, 180.0, 11.5),
+            h_spring: Spring::new(30.0, 180.0, 11.5),
             expanded: false,
             active_tab: "media".into(),
             osd_banner: None,
@@ -102,7 +102,7 @@ impl DynamicIslandView {
             media_anchor_pos: 0.0,
             media_anchor_at: Instant::now(),
             media_render_pos: 0.0,
-            pill_rect: RectF::new(156.0, 2.0, 148.0, 28.0),
+            pill_rect: RectF::new(191.5, 2.0, 77.0, 30.0),
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
@@ -259,6 +259,11 @@ impl DynamicIslandView {
     }
 
     pub fn tick(&mut self, dt: f32, cfg: &MacDeskConfig, snap: &AppSnapshot) -> bool {
+        if !is_island_visible(&cfg.island) || snap.fullscreen_active {
+            self.win.hide_and_release();
+            self.dirty = false;
+            return false;
+        }
         let mut animating = false;
         if let Some(ref osd) = self.osd_banner {
             if Instant::now() >= osd.expires_at {
@@ -327,6 +332,11 @@ impl DynamicIslandView {
         }
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
+        let logical_screen_w = self.screen_w as f32 / self.win.dpi_scale.max(0.5);
+        let media_compact_width = (logical_screen_w
+            * (cfg.island.media_compact_width_percent.clamp(6.0, 18.0) / 100.0))
+            .clamp(150.0, 320.0);
+        let idle_width = (logical_screen_w * 0.04).clamp(68.0, 112.0);
         let (target_w, target_h) = if self.expanded {
             (
                 436.0,
@@ -341,9 +351,24 @@ impl DynamicIslandView {
         } else if self.osd_banner.is_some() {
             (256.0, 36.0)
         } else {
-            (slot.width, 30.0)
+            (
+                if slot.slot == "media" {
+                    media_compact_width
+                } else if slot.slot == "idle" {
+                    idle_width
+                } else {
+                    slot.width
+                },
+                30.0,
+            )
         };
 
+        let expanding = target_w > self.w_spring.value || target_h > self.h_spring.value;
+        let (stiffness, damping) = if expanding { (180.0, 11.5) } else { (180.0, 30.0) };
+        self.w_spring.stiffness = stiffness;
+        self.w_spring.damping = damping;
+        self.h_spring.stiffness = stiffness;
+        self.h_spring.damping = damping;
         self.w_spring.set_target(target_w);
         self.h_spring.set_target(target_h);
         if self.w_spring.step(dt) {
@@ -367,6 +392,7 @@ impl DynamicIslandView {
     ) {
         if !is_island_visible(&cfg.island) || snap.fullscreen_active {
             self.win.hide_and_release();
+            self.dirty = false;
             return;
         }
         if let Some(id) = self.notif_selected {
@@ -409,7 +435,7 @@ impl DynamicIslandView {
             }
         }
 
-        let pw = self.w_spring.value.clamp(120.0, 444.0);
+        let pw = self.w_spring.value.clamp(68.0, 444.0);
         let ph = self.h_spring.value.clamp(28.0, 336.0);
         let px = (Self::WIN_W as f32 - pw) * 0.5;
         let py = 2.0;
@@ -513,8 +539,7 @@ impl DynamicIslandView {
                     1.0,
                 );
             } else {
-                c.fill_rounded_rect(pill, radius, theme.island_bg);
-                c.stroke_rounded_rect(pill.inset(0.5, 0.5), radius, theme.island_border, 1.0);
+                c.fill_rounded_rect(pill, radius, Color::rgba(0.0, 0.0, 0.0, 1.0));
             }
 
             let white = Color::rgba(0.98, 0.98, 1.0, 0.96);
@@ -552,21 +577,31 @@ impl DynamicIslandView {
                         TextAlign::Right,
                     );
                 } else {
-                    // Compact slot with unified moon-white equalizer & 1.6px progress hairline
-                    let text_left = if slot.slot == "media" && st.media.playing {
-                        let base_x = pill.x + 13.0;
+                    // Compact media is a pair of wings around the untouched black camera gap.
+                    if slot.slot == "media" {
+                        let art = RectF::new(pill.x + 9.0, pill.cy() - 11.0, 22.0, 22.0);
+                        if let Some(ref bmp) = sharp_cover {
+                            c.fill_rounded_bitmap_cover(art, 11.0, bmp);
+                        } else {
+                            c.fill_circle(art.cx(), art.cy(), 11.0, Color::rgb_u8(52, 58, 72, 1.0));
+                            c.fill_circle(art.cx() + 2.0, art.cy() - 2.0, 4.0, moon.with_alpha(0.8));
+                        }
+                        let base_x = pill.right() - 29.0;
                         let cy = pill.cy();
                         for i in 0..4 {
                             let phase = wave_phase + i as f32 * 1.45;
-                            let h = 4.0 + ((phase.sin() * 0.5 + 0.5) * 9.0);
+                            let h = if st.media.playing {
+                                4.0 + ((phase.sin() * 0.5 + 0.5) * 11.0)
+                            } else {
+                                3.0
+                            };
                             c.fill_rounded_rect(
-                                RectF::new(base_x + i as f32 * 4.2, cy - h * 0.5, 2.2, h),
-                                1.1,
-                                moon,
+                                RectF::new(base_x + i as f32 * 4.0, cy - h * 0.5, 2.5, h),
+                                1.25,
+                                Color::rgb_u8(255, 145, 62, 1.0),
                             );
                         }
-                        34.0
-                    } else {
+                    } else if slot.slot != "idle" {
                         let dot_col = if slot.is_alert {
                             theme.warn
                         } else if slot.slot == "media" {
@@ -577,28 +612,13 @@ impl DynamicIslandView {
                             Color::rgba(1.0, 1.0, 1.0, 0.35)
                         };
                         c.fill_circle(pill.x + 16.0, pill.cy(), 3.6, dot_col);
-                        26.0
-                    };
+                    }
                     let text = if slot.badge_text.is_empty() {
                         "MacDesk".to_string()
                     } else {
                         slot.badge_text.clone()
                     };
-                    if slot.slot == "media" {
-                        c.draw_serif_text(
-                            &text,
-                            RectF::new(
-                                pill.x + text_left,
-                                pill.y,
-                                (pill.w - text_left - 14.0).max(40.0),
-                                pill.h,
-                            ),
-                            12.5,
-                            TextWeight::SemiBold,
-                            moon_lit,
-                            TextAlign::Center,
-                        );
-                    } else {
+                    if slot.slot != "media" && slot.slot != "idle" {
                         c.draw_text(
                             &text,
                             RectF::new(
@@ -611,22 +631,6 @@ impl DynamicIslandView {
                             TextWeight::Medium,
                             white,
                             TextAlign::Center,
-                        );
-                    }
-                    if slot.slot == "media" && st.media.dur_sec > 1.0 {
-                        let ratio = (st.media.pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32;
-                        let track_w = (pill.w - 36.0).max(20.0);
-                        let track_x = pill.x + 18.0;
-                        let track_y = pill.bottom() - 2.4;
-                        c.fill_rounded_rect(
-                            RectF::new(track_x, track_y, track_w, 1.5),
-                            0.75,
-                            Color::rgba(1.0, 1.0, 1.0, 0.12),
-                        );
-                        c.fill_rounded_rect(
-                            RectF::new(track_x, track_y, track_w * ratio, 1.5),
-                            0.75,
-                            moon.with_alpha(0.85),
                         );
                     }
                 }
