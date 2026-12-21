@@ -82,8 +82,8 @@ impl DynamicIslandView {
         Ok(Self {
             win,
             screen_w,
-            w_spring: Spring::new(77.0, 180.0, 11.5),
-            h_spring: Spring::new(30.0, 180.0, 11.5),
+            w_spring: Spring::new(77.0, 180.0, 16.0),
+            h_spring: Spring::new(30.0, 180.0, 16.0),
             expanded: false,
             active_tab: "media".into(),
             osd_banner: None,
@@ -364,7 +364,7 @@ impl DynamicIslandView {
         };
 
         let expanding = target_w > self.w_spring.value || target_h > self.h_spring.value;
-        let (stiffness, damping) = if expanding { (180.0, 11.5) } else { (180.0, 30.0) };
+        let (stiffness, damping) = if expanding { (180.0, 16.0) } else { (180.0, 30.0) };
         self.w_spring.stiffness = stiffness;
         self.w_spring.damping = damping;
         self.h_spring.stiffness = stiffness;
