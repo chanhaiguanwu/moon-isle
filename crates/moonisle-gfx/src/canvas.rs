@@ -832,6 +832,58 @@ impl<'a> GlassCanvas<'a> {
                     outline_circle(self, 4.0, 2.0, 2.1, color);
                 }
             }
+            "apple-timer" => {
+                // Minimal Apple Dynamic Island timer glyph: open circular arc (~290deg from 12 o'clock)
+                // plus a short top tick and a clean hand pointing to ~10:30.
+                let rad = 8.2 * scale;
+                let a0 = -std::f32::consts::FRAC_PI_2;
+                let a1 = a0 + 292.0_f32.to_radians();
+                let sx = cx + rad * a0.cos();
+                let sy = cy + rad * a0.sin();
+                let ex = cx + rad * a1.cos();
+                let ey = cy + rad * a1.sin();
+                let ring_w = 2.4 * scale;
+                unsafe {
+                    if let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() {
+                        if let Ok(sink) = geo.Open() {
+                            sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddArc(&D2D1_ARC_SEGMENT {
+                                point: Vector2 { X: ex, Y: ey },
+                                size: D2D_SIZE_F { width: rad, height: rad },
+                                rotationAngle: 0.0,
+                                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                arcSize: D2D1_ARC_SIZE_LARGE,
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                            if sink.Close().is_ok() {
+                                self.set_solid(color);
+                                self.ctx.DrawGeometry(&geo, self.solid_brush, ring_w, round_style.as_ref());
+                            }
+                        }
+                    }
+                    // Short 12 o'clock inward notch + 10:30 hand
+                    self.set_solid(color);
+                    self.ctx.DrawLine(
+                        Vector2 { X: cx, Y: cy - rad },
+                        Vector2 { X: cx, Y: cy - rad + 2.8 * scale },
+                        self.solid_brush,
+                        ring_w,
+                        round_style.as_ref(),
+                    );
+                    let hand_angle = (-135.0_f32).to_radians();
+                    self.ctx.DrawLine(
+                        Vector2 { X: cx, Y: cy },
+                        Vector2 {
+                            X: cx + 4.8 * scale * hand_angle.cos(),
+                            Y: cy + 4.8 * scale * hand_angle.sin(),
+                        },
+                        self.solid_brush,
+                        ring_w,
+                        round_style.as_ref(),
+                    );
+                }
+                fill_circle(self, 0.0, 0.0, 1.4, color);
+            }
             "timer" | "focus" => {
                 if weight == PhosphorWeight::Duotone {
                     fill_circle(self, 0.0, 1.0, 7.0, muted);
@@ -938,20 +990,45 @@ impl<'a> GlassCanvas<'a> {
             }
             "speaker-high" | "volume" | "speaker-slash" | "muted" => {
                 let body_col = if weight == PhosphorWeight::Duotone { muted } else { color };
-                self.fill_rounded_rect(RectF::new(cx - 10.0 * scale, cy - 3.0 * scale, 4.0 * scale, 6.0 * scale), scale, color);
-                self.fill_triangle(p(-7.0, -3.0), p(1.0, -9.0), p(1.0, 9.0), body_col);
+                self.fill_rounded_rect(RectF::new(cx - 10.0 * scale, cy - 3.0 * scale, 4.2 * scale, 6.0 * scale), 1.1 * scale, color);
+                self.fill_triangle(p(-6.8, -3.0), p(0.5, -8.2), p(0.5, 8.2), body_col);
                 if weight == PhosphorWeight::Duotone {
-                    line(self, p(-7.0, -3.0), p(1.0, -9.0), color);
-                    line(self, p(1.0, -9.0), p(1.0, 9.0), color);
-                    line(self, p(1.0, 9.0), p(-7.0, 3.0), color);
+                    line(self, p(-6.8, -3.0), p(0.5, -8.2), color);
+                    line(self, p(0.5, -8.2), p(0.5, 8.2), color);
+                    line(self, p(0.5, 8.2), p(-6.8, 3.0), color);
                 }
                 if kind == "speaker-slash" || kind == "muted" {
-                    line(self, p(4.0, -5.0), p(10.0, 5.0), color);
-                    line(self, p(10.0, -5.0), p(4.0, 5.0), color);
+                    line(self, p(4.0, -4.5), p(9.8, 4.5), color);
+                    line(self, p(9.8, -4.5), p(4.0, 4.5), color);
                 } else {
-                    for (dx, dy) in [(4.0, 4.0), (7.0, 7.0)] {
-                        line(self, p(2.0, -dy), p(dx, 0.0), color);
-                        line(self, p(dx, 0.0), p(2.0, dy), color);
+                    // Clean circular sound-wave arcs instead of pointed chevrons.
+                    let origin = p(1.0, 0.0);
+                    let half = 38.0_f32.to_radians();
+                    for rad_u in [4.2_f32, 7.6] {
+                        let rad = rad_u * scale;
+                        let sx = origin.0 + rad * (-half).cos();
+                        let sy = origin.1 + rad * (-half).sin();
+                        let ex = origin.0 + rad * half.cos();
+                        let ey = origin.1 + rad * half.sin();
+                        unsafe {
+                            if let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() {
+                                if let Ok(sink) = geo.Open() {
+                                    sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                                        point: Vector2 { X: ex, Y: ey },
+                                        size: D2D_SIZE_F { width: rad, height: rad },
+                                        rotationAngle: 0.0,
+                                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                        arcSize: D2D1_ARC_SIZE_SMALL,
+                                    });
+                                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                                    if sink.Close().is_ok() {
+                                        self.set_solid(color);
+                                        self.ctx.DrawGeometry(&geo, self.solid_brush, sw, round_style.as_ref());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1048,7 +1125,7 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
-    /// Regular weight tab icons on the shared 24-unit grid.
+    /// Regular weight tab icons centered cleanly (~16px inside 28x28 hit area).
     pub fn draw_island_tab_icon(&self, tab_id: &str, r: RectF, color: Color) {
         let kind = match tab_id {
             "media" => "music-notes",
@@ -1058,17 +1135,27 @@ impl<'a> GlassCanvas<'a> {
             "ai" => "sparkle",
             _ => "lightning",
         };
-        self.draw_phosphor_icon(kind, r, color, PhosphorWeight::Regular);
+        let glyph = 16.0_f32.min(r.w).min(r.h);
+        let box_r = RectF::new(r.cx() - glyph * 0.5, r.cy() - glyph * 0.5, glyph, glyph);
+        self.draw_phosphor_icon(kind, box_r, color, PhosphorWeight::Regular);
     }
 
-    /// Clean vector icons for media transport controls (prev / next / play / pause / volume / muted).
+    /// Clean centered vector icons (~16px) for media transport controls (prev / next / play / pause / volume / muted).
     pub fn draw_transport_icon(&self, kind: &str, r: RectF, color: Color) {
         let icon = match kind {
             "prev" => "skip-back",
             "next" => "skip-forward",
             other => other,
         };
-        self.draw_phosphor_icon(icon, r, color, PhosphorWeight::Fill);
+        let glyph = match icon {
+            "pause" | "play" => 15.0_f32,
+            "volume" | "muted" => 17.0_f32,
+            _ => 16.0_f32,
+        }
+        .min(r.w)
+        .min(r.h);
+        let box_r = RectF::new(r.cx() - glyph * 0.5, r.cy() - glyph * 0.5, glyph, glyph);
+        self.draw_phosphor_icon(icon, box_r, color, PhosphorWeight::Fill);
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Color) {

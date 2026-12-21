@@ -57,6 +57,7 @@ pub enum AppAction {
     ToggleLaunchpad,
     LaunchpadTogglePin(String),
     LaunchpadLaunch(String),
+    LaunchpadAddFiles(Vec<String>),
     ToggleStageWall,
     StartColorPicker,
     PowerAction(&'static str),

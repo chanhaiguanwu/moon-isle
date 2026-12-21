@@ -96,10 +96,13 @@ pub struct DynamicIslandView {
     launchpad_prev_tab: String,
     launchpad_opened_at: Instant,
     launchpad_last_scan: Option<Instant>,
+    launchpad_page: usize,
+    launchpad_total_pages: usize,
     launchpad_hits: Vec<(RectF, String)>,
     launchpad_icon_cache: IconCache,
     satellite_rect: RectF,
     pub lan_peers: Vec<LanDevice>,
+    pub lan_phone_url: Option<String>,
     pub lan_offer: Option<LanIncomingOffer>,
     pub lan_progress: Option<(u64, u64, u64)>,
     pub lan_completed: Option<(Option<PathBuf>, Instant)>,
@@ -177,10 +180,13 @@ impl DynamicIslandView {
             launchpad_prev_tab: "media".into(),
             launchpad_opened_at: Instant::now(),
             launchpad_last_scan: None,
+            launchpad_page: 0,
+            launchpad_total_pages: 1,
             launchpad_hits: Vec::new(),
             launchpad_icon_cache: IconCache::new(256),
             satellite_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
             lan_peers: Vec::new(),
+            lan_phone_url: None,
             lan_offer: None,
             lan_progress: None,
             lan_completed: None,
@@ -227,6 +233,14 @@ impl DynamicIslandView {
         self.dirty = true;
     }
 
+    pub fn reload_launchpad_apps(&mut self) {
+        self.launchpad_apps = app_index::scan_apps();
+        self.launchpad_last_scan = Some(Instant::now());
+        self.launchpad_page = 0;
+        self.launchpad_selected = 0;
+        self.dirty = true;
+    }
+
     pub fn toggle_launchpad(&mut self) {
         if self.launchpad_open {
             self.close_launchpad();
@@ -234,7 +248,7 @@ impl DynamicIslandView {
         }
         self.launchpad_prev_expanded = self.expanded;
         self.launchpad_prev_tab = self.active_tab.clone();
-        // Reuse recent Start Menu / Recent scan for 60s to avoid blocking the UI thread on every toggle.
+        // Reuse recent launchpad scan for 60s to avoid blocking the UI thread on every toggle.
         let need_scan = self
             .launchpad_last_scan
             .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60));
@@ -245,6 +259,7 @@ impl DynamicIslandView {
         }
         self.launchpad_query.clear();
         self.launchpad_selected = 0;
+        self.launchpad_page = 0;
         self.launchpad_opened_at = Instant::now();
         self.launchpad_open = true;
         self.expanded = false;
@@ -320,10 +335,6 @@ impl DynamicIslandView {
                             continue;
                         }
                     }
-                    if self.expanded && RectF::new(self.pill_rect.right() - 42.0, self.pill_rect.y + 10.0, 28.0, 28.0).contains(x, y) {
-                        self.toggle_launchpad();
-                        continue;
-                    }
                     if self.bubble_rect.contains(x, y) {
                         if let Some(activity) = &self.secondary_activity {
                             self.manual_override = Some(activity.kind.clone());
@@ -380,12 +391,13 @@ impl DynamicIslandView {
                 WindowEvent::Char { ch } if self.launchpad_open && !ch.is_control() => {
                     self.launchpad_query.push(ch);
                     self.launchpad_selected = 0;
+                    self.launchpad_page = 0;
                     self.dirty = true;
                 }
                 WindowEvent::KeyDown { vk } if self.launchpad_open => {
                     match vk {
                         0x1B => self.close_launchpad(),
-                        0x08 => { self.launchpad_query.pop(); self.launchpad_selected = 0; }
+                        0x08 => { self.launchpad_query.pop(); self.launchpad_selected = 0; self.launchpad_page = 0; }
                         0x25 => self.launchpad_selected = self.launchpad_selected.saturating_sub(1),
                         0x27 => self.launchpad_selected = (self.launchpad_selected + 1).min(self.launchpad_hits.len().saturating_sub(1)),
                         0x26 => self.launchpad_selected = self.launchpad_selected.saturating_sub(8),
@@ -405,7 +417,17 @@ impl DynamicIslandView {
                     self.close_launchpad();
                 }
                 WindowEvent::Wheel { delta, .. } => {
-                    if self.expanded
+                    if self.launchpad_open && delta != 0 && self.launchpad_total_pages > 1 {
+                        if delta < 0 && self.launchpad_page + 1 < self.launchpad_total_pages {
+                            self.launchpad_page += 1;
+                            self.launchpad_selected = 0;
+                            self.dirty = true;
+                        } else if delta > 0 && self.launchpad_page > 0 {
+                            self.launchpad_page -= 1;
+                            self.launchpad_selected = 0;
+                            self.dirty = true;
+                        }
+                    } else if self.expanded
                         && self.active_tab == "notif"
                         && self.notif_selected.is_none()
                         && delta != 0
@@ -420,9 +442,13 @@ impl DynamicIslandView {
                     }
                 }
                 WindowEvent::DroppedFiles(paths) => {
-                    actions.push(AppAction::IslandShelfAdd(paths));
-                    self.expanded = true;
-                    self.active_tab = "shelf".into();
+                    if self.launchpad_open {
+                        actions.push(AppAction::LaunchpadAddFiles(paths));
+                    } else {
+                        actions.push(AppAction::IslandShelfAdd(paths));
+                        self.expanded = true;
+                        self.active_tab = "shelf".into();
+                    }
                     self.dirty = true;
                 }
                 _ => {}
@@ -555,8 +581,9 @@ impl DynamicIslandView {
         let next_secondary = activities.iter().enumerate()
             .find(|(i, _)| *i != primary_index)
             .map(|(_, activity)| activity.clone());
-        // Keep at most one secondary activity visible; lower ranked items remain queued in the model.
-        let has_secondary = next_secondary.is_some();
+        let compact_timer_tick = !self.expanded && !self.launchpad_open && self.osd_banner.is_none() && !lan_active && slot.slot == "timer";
+        // Hide secondary bubble alongside the wide Apple timer capsule so it does not collide with top-bar tray icons.
+        let has_secondary = next_secondary.is_some() && !compact_timer_tick;
         if has_secondary { self.secondary_activity = next_secondary; }
         self.bubble_spring.stiffness = 180.0;
         self.bubble_spring.damping = 16.0;
@@ -574,8 +601,8 @@ impl DynamicIslandView {
         } else {
             self.finder_was_visible = false;
         }
-        // Keep the fallback watchdog only when Finder is unavailable.
-        if !finder.visible && self.last_topmost_tick.elapsed() >= std::time::Duration::from_millis(900) {
+        // Always keep TOPMOST watchdog active (even when MyDockFinder is visible) so the Finder bar never covers the island.
+        if self.last_topmost_tick.elapsed() >= std::time::Duration::from_millis(450) {
             self.last_topmost_tick = Instant::now();
             self.win.bring_to_topmost();
         }
@@ -624,9 +651,6 @@ impl DynamicIslandView {
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
         let logical_screen_w = self.screen_w as f32 / self.win.dpi_scale.max(0.5);
-        let media_compact_width = (logical_screen_w
-            * (cfg.island.media_compact_width_percent.clamp(6.0, 18.0) / 100.0))
-            .clamp(150.0, 320.0);
         let idle_width = (logical_screen_w * 0.04).clamp(68.0, 112.0);
         let (target_w, target_h) = if self.lan_offer.is_some() {
             (436.0, 214.0)
@@ -651,15 +675,11 @@ impl DynamicIslandView {
         } else if self.launchpad_open {
             (640.0, 300.0)
         } else if !self.expanded && slot.slot == "timer" {
-            // Atoll live-activity form: wide capsule (~40% screen, up to
-            // 700), stopwatch at the left end, big time at the right end,
-            // large black gap between — not a centered compact pill.
-            ((logical_screen_w * 0.40).clamp(560.0, 700.0), 52.0)
+            // Apple live-activity timer capsule: wide dark pill with minimal left timer icon & right time/controls.
+            ((logical_screen_w * 0.36).clamp(480.0, 620.0), 48.0)
         } else {
             (
-                if slot.slot == "media" {
-                    media_compact_width
-                } else if slot.slot == "idle" {
+                if slot.slot == "idle" {
                     idle_width
                 } else {
                     slot.width
@@ -743,6 +763,7 @@ impl DynamicIslandView {
             target_win_h,
         );
         self.win.show();
+        self.win.bring_to_topmost();
 
         let st = self.runtime_state(cfg, snap);
         let activities = resolve_activities(&cfg.island, &st);
@@ -751,11 +772,16 @@ impl DynamicIslandView {
             .unwrap_or(0);
         let slot = activities.get(primary_index).cloned()
             .unwrap_or_else(|| resolve_compact_slot(&cfg.island, &st));
+        let lan_banner_active = self.lan_offer.is_some()
+            || self.lan_progress.is_some()
+            || self.lan_completed.is_some()
+            || self.lan_failed_until.is_some();
+        let compact_timer = !self.expanded && !self.launchpad_open && self.osd_banner.is_none() && !lan_banner_active && slot.slot == "timer";
         let secondary = activities.iter().enumerate()
             .find(|(i, _)| *i != primary_index)
             .map(|(_, activity)| activity.clone())
             .or_else(|| self.secondary_activity.clone())
-            .filter(|_| self.osd_banner.is_none() && self.bubble_spring.value > 0.02);
+            .filter(|_| self.osd_banner.is_none() && !compact_timer && self.bubble_spring.value > 0.02);
         let tabs = get_visible_tabs(&cfg.island);
         if !tabs.iter().any(|t| t.id == self.active_tab) {
             if let Some(first) = tabs.first() {
@@ -785,11 +811,6 @@ impl DynamicIslandView {
         };
         let bubble = RectF::new(bubble_x, bubble_y, bubble_d, bubble_d);
         self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
-        let lan_banner_active = self.lan_offer.is_some()
-            || self.lan_progress.is_some()
-            || self.lan_completed.is_some()
-            || self.lan_failed_until.is_some();
-        let compact_timer = !self.expanded && self.osd_banner.is_none() && !lan_banner_active && slot.slot == "timer";
         let sat_x = if secondary.is_some() && self.osd_banner.is_none() { bubble.right() + 7.0 } else { pill.right() + 8.0 };
         let sat_y = if is_expanded {
             pill.y + 10.0
@@ -821,10 +842,15 @@ impl DynamicIslandView {
             } else {
                 filter_apps(&self.launchpad_apps, &self.launchpad_query)
             };
-            let lp_limit = if self.launchpad_query.is_empty() { 16 } else { 12 };
+            let page_size = if self.launchpad_query.is_empty() { 16 } else { 12 };
+            let total_pages = lp_source.len().div_ceil(page_size).max(1);
+            self.launchpad_total_pages = total_pages;
+            self.launchpad_page = self.launchpad_page.min(total_pages - 1);
+            let skip = if self.launchpad_query.is_empty() { self.launchpad_page * page_size } else { 0 };
             let mut items: Vec<_> = lp_source
                 .into_iter()
-                .take(lp_limit)
+                .skip(skip)
+                .take(page_size)
                 .map(|app| {
                     let pinned = cfg.launchpad.pinned.iter().any(|p| p.eq_ignore_ascii_case(&app.path));
                     let bmp = self.launchpad_icon_cache.get_or_extract(&app.path, 48).and_then(|icon| {
@@ -852,6 +878,8 @@ impl DynamicIslandView {
         self.launchpad_hits = lp_hits;
         let calc_result = if self.launchpad_open { eval_calc(&self.launchpad_query) } else { None };
         let lp_selected = self.launchpad_selected;
+        let lp_page = self.launchpad_page;
+        let lp_total_pages = self.launchpad_total_pages;
         let launchpad_open = self.launchpad_open;
         let launchpad_query = self.launchpad_query.clone();
         let satellite_rect = self.satellite_rect;
@@ -912,7 +940,10 @@ impl DynamicIslandView {
                 c.fill_rounded_rect(search, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.075));
                 c.draw_phosphor_icon("magnifying-glass", RectF::new(search.x + 9.0, search.cy() - 12.0, 24.0, 24.0), slate_sub, PhosphorWeight::Regular);
                 if launchpad_query.is_empty() {
-                    c.draw_text("搜索应用、最近文件或输入算式…", RectF::new(search.x + 42.0, search.y, search.w - 60.0, search.h), 14.5, TextWeight::Normal, slate_dim.with_alpha(0.65), TextAlign::Left);
+                    c.draw_text("搜索应用、算式，或直接拖入快捷方式…", RectF::new(search.x + 42.0, search.y, search.w - 110.0, search.h), 14.0, TextWeight::Normal, slate_dim.with_alpha(0.65), TextAlign::Left);
+                    if lp_total_pages > 1 {
+                        c.draw_text(&format!("滚轮翻页 {}/{}", lp_page + 1, lp_total_pages), RectF::new(search.right() - 108.0, search.y, 94.0, search.h), 11.5, TextWeight::Medium, slate_dim.with_alpha(0.75), TextAlign::Right);
+                    }
                 } else {
                     c.draw_text(&launchpad_query, RectF::new(search.x + 42.0, search.y, search.w - 90.0, search.h), 16.0, TextWeight::Normal, moon_lit, TextAlign::Left);
                 }
@@ -1154,34 +1185,44 @@ impl DynamicIslandView {
                     }
                 } else {
                     if slot.slot == "timer" {
-                        let green = Color::rgb_u8(93, 230, 145, 1.0);
-                        c.draw_phosphor_icon("timer", RectF::new(pill.x + 22.0, pill.cy() - 12.0, 24.0, 24.0), green, PhosphorWeight::Duotone);
-                        let mins = timer_remaining_sec / 60; let secs = timer_remaining_sec % 60;
-                        c.draw_text(&format!("{mins:02}:{secs:02}"), RectF::new(pill.right() - 205.0, pill.y + 2.0, 105.0, 34.0), 26.0, TextWeight::Bold, white, TextAlign::Right);
-                        let track = RectF::new(pill.right() - 198.0, pill.bottom() - 11.0, 98.0, 2.0);
-                        c.fill_rounded_rect(track, 1.0, Color::rgba(1.0,1.0,1.0,0.15));
+                        // Apple Dynamic Island minimal timer UI: clean green open-arc timer on left,
+                        // crisp M:SS + thin bar + two round dark buttons on right.
+                        let apple_green = Color::rgb_u8(76, 217, 100, 1.0);
+                        c.draw_phosphor_icon(
+                            "apple-timer",
+                            RectF::new(pill.x + 22.0, pill.cy() - 13.0, 26.0, 26.0),
+                            apple_green,
+                            PhosphorWeight::Regular,
+                        );
+                        let mins = timer_remaining_sec / 60;
+                        let secs = timer_remaining_sec % 60;
+                        let pause = RectF::new(pill.right() - 78.0, pill.cy() - 14.0, 28.0, 28.0);
+                        let close = RectF::new(pill.right() - 42.0, pill.cy() - 14.0, 28.0, 28.0);
+                        let time_r = RectF::new(pause.x - 104.0, pill.y + 4.0, 92.0, 30.0);
+                        c.draw_text(&format!("{mins}:{secs:02}"), time_r, 23.0, TextWeight::Bold, white, TextAlign::Right);
+                        let track = RectF::new(pause.x - 74.0, pill.bottom() - 10.0, 62.0, 2.5);
+                        c.fill_rounded_rect(track, 1.25, Color::rgba(1.0, 1.0, 1.0, 0.16));
                         let remain = if timer_total_sec > 0 { timer_remaining_sec as f32 / timer_total_sec as f32 } else { 0.0 };
-                        c.fill_rounded_rect(RectF::new(track.x, track.y, track.w * remain.clamp(0.0,1.0), track.h), 1.0, green);
-                        let pause = RectF::new(pill.right()-75.0, pill.cy()-13.0, 26.0, 26.0);
-                        let close = RectF::new(pill.right()-42.0, pill.cy()-13.0, 26.0, 26.0);
-                        let p_col = if hover_pos.is_some_and(|(hx, hy)| pause.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
-                        let c_col = if hover_pos.is_some_and(|(hx, hy)| close.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
-                        c.fill_circle(pause.cx(), pause.cy(), 13.0, p_col);
-                        c.fill_circle(close.cx(), close.cy(), 13.0, c_col);
-                        c.draw_phosphor_icon(if timer_running { "pause" } else { "play" }, pause.inset(5.0, 5.0), moon, PhosphorWeight::Fill);
-                        c.draw_phosphor_icon("x", close.inset(5.0, 5.0), moon, PhosphorWeight::Regular);
-                        hits.push(Hit { rect: pause, action: AppAction::IslandTimerToggle }); hits.push(Hit { rect: close, action: AppAction::IslandTimerCancel });
+                        c.fill_rounded_rect(RectF::new(track.x, track.y, track.w * remain.clamp(0.0, 1.0), track.h), 1.25, apple_green);
+                        let p_col = if hover_pos.is_some_and(|(hx, hy)| pause.contains(hx, hy)) { Color::rgb_u8(62, 65, 72, 1.0) } else { Color::rgb_u8(40, 42, 47, 1.0) };
+                        let c_col = if hover_pos.is_some_and(|(hx, hy)| close.contains(hx, hy)) { Color::rgb_u8(62, 65, 72, 1.0) } else { Color::rgb_u8(40, 42, 47, 1.0) };
+                        c.fill_circle(pause.cx(), pause.cy(), 14.0, p_col);
+                        c.fill_circle(close.cx(), close.cy(), 14.0, c_col);
+                        c.draw_phosphor_icon(if timer_running { "pause" } else { "play" }, pause.inset(7.0, 7.0), white, PhosphorWeight::Fill);
+                        c.draw_phosphor_icon("x", close.inset(7.5, 7.5), white, PhosphorWeight::Regular);
+                        hits.push(Hit { rect: pause, action: AppAction::IslandTimerToggle });
+                        hits.push(Hit { rect: close, action: AppAction::IslandTimerCancel });
                     } else {
-                    // Compact media is a pair of wings around the untouched black camera gap.
+                    // Compact media: circular cover on left + live lyric/title in center + orange bars on right.
                     if slot.slot == "media" {
-                        let art = RectF::new(pill.x + 9.0, pill.cy() - 11.0, 22.0, 22.0);
+                        let art = RectF::new(pill.x + 8.0, pill.cy() - 11.0, 22.0, 22.0);
                         if let Some(ref bmp) = sharp_cover {
                             c.fill_rounded_bitmap_cover(art, 11.0, bmp);
                         } else {
                             c.fill_circle(art.cx(), art.cy(), 11.0, Color::rgb_u8(52, 58, 72, 1.0));
                             c.fill_circle(art.cx() + 2.0, art.cy() - 2.0, 4.0, moon.with_alpha(0.8));
                         }
-                        let base_x = pill.right() - 29.0;
+                        let base_x = pill.right() - 28.0;
                         let cy = pill.cy();
                         for i in 0..4 {
                             let phase = wave_phase + i as f32 * 1.45;
@@ -1195,6 +1236,29 @@ impl DynamicIslandView {
                                 1.25,
                                 Color::rgb_u8(255, 145, 62, 1.0),
                             );
+                        }
+                        let lyric_text = if !slot.badge_text.is_empty() {
+                            slot.badge_text.as_str()
+                        } else {
+                            st.media.title.as_str()
+                        };
+                        if !lyric_text.is_empty() && pill.w > 110.0 {
+                            c.draw_serif_text(
+                                lyric_text,
+                                RectF::new(art.right() + 8.0, pill.y, (base_x - art.right() - 16.0).max(40.0), pill.h - 2.0),
+                                12.5,
+                                TextWeight::SemiBold,
+                                moon_lit,
+                                TextAlign::Center,
+                            );
+                        }
+                        if st.media.dur_sec > 1.0 {
+                            let ratio = (live_pos_sec / st.media.dur_sec).clamp(0.0, 1.0) as f32;
+                            let track_w = (pill.w - 36.0).max(20.0);
+                            let track_x = pill.x + 18.0;
+                            let track_y = pill.bottom() - 2.4;
+                            c.fill_rounded_rect(RectF::new(track_x, track_y, track_w, 1.5), 0.75, Color::rgba(1.0, 1.0, 1.0, 0.12));
+                            c.fill_rounded_rect(RectF::new(track_x, track_y, track_w * ratio, 1.5), 0.75, moon.with_alpha(0.85));
                         }
                     } else if slot.slot != "idle" {
                         let dot_col = if slot.is_alert {
@@ -1263,7 +1327,7 @@ impl DynamicIslandView {
 
                 // Right-aligned equalizer (4 bars) + icon tabs (28x28 each)
                 let eq_w = 22.0;
-                let eq_x = pill.right() - pad_x - eq_w - 36.0;
+                let eq_x = pill.right() - pad_x - eq_w;
                 let eq_cy = pill.y + pad_top + 14.0;
                 for i in 0..4 {
                     let h = if st.media.playing {
@@ -1618,15 +1682,28 @@ impl DynamicIslandView {
                     );
                 }
                 "shelf" => {
+                    let phone_hint = self
+                        .lan_phone_url
+                        .as_ref()
+                        .map(|u| format!("手机浏览器传文件：{u}"))
+                        .unwrap_or_else(|| "手机传文件：请连接局域网 Wi-Fi".into());
                     if self.shelf_files.is_empty() {
-                        let drop_r = body.inset(4.0, 8.0);
+                        let drop_r = RectF::new(body.x + 4.0, body.y + 4.0, body.w - 8.0, body.h - 32.0);
                         c.stroke_rounded_rect(drop_r, 14.0, Color::rgba(1.0, 1.0, 1.0, 0.24), 1.2);
                         c.draw_text(
-                            "将任意文件拖放到此处暂存\n点击文件即可直接拖出到微信 / QQ / 桌面",
+                            "将任意文件拖放到此处暂存\n点击文件即可拖出到微信 / QQ / 桌面",
                             drop_r,
-                            12.5,
+                            12.0,
                             TextWeight::Medium,
                             muted,
+                            TextAlign::Center,
+                        );
+                        c.draw_text(
+                            &phone_hint,
+                            RectF::new(body.x + 4.0, body.bottom() - 22.0, body.w - 8.0, 20.0),
+                            11.0,
+                            TextWeight::Medium,
+                            moon.with_alpha(0.85),
                             TextAlign::Center,
                         );
                     } else if let Some(path) = self.lan_send_path.as_ref() {
@@ -1685,8 +1762,16 @@ impl DynamicIslandView {
                                 action: AppAction::IslandShelfRemove(idx),
                             });
                         }
+                        c.draw_text(
+                            &phone_hint,
+                            RectF::new(body.x, body.bottom() - 22.0, body.w - 76.0, 22.0),
+                            10.5,
+                            TextWeight::Medium,
+                            moon.with_alpha(0.8),
+                            TextAlign::Left,
+                        );
                         let clr = RectF::new(body.right() - 68.0, body.bottom() - 22.0, 68.0, 22.0);
-                        draw_pill_button(c, clr, "清空暂存", false, false, &Theme::DARK);
+                        draw_pill_button(c, clr, "清空暂存", false, hover_pos.is_some_and(|(hx, hy)| clr.contains(hx, hy)), &Theme::DARK);
                         hits.push(Hit { rect: clr, action: AppAction::IslandShelfClear });
                     }
                 }
@@ -1875,11 +1960,6 @@ impl DynamicIslandView {
                         });
                     }
                 }
-            }
-            if show_satellite && is_expanded {
-                let r = RectF::new(pill.right() - 42.0, pill.y + 10.0, 28.0, 28.0);
-                c.fill_circle(r.cx(), r.cy(), r.w * 0.5, Color::rgba(0.0, 0.0, 0.0, 0.86));
-                c.draw_phosphor_icon("grid-four", r.inset(3.0, 3.0), moon_lit, PhosphorWeight::Fill);
             }
         });
 

@@ -166,6 +166,7 @@ fn main() -> Result<()> {
         cfg_store.data.clone(),
     );
     let lan = lan_share::start(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "MoonIsle".into()));
+    island.lan_phone_url = lan.phone_url.clone();
 
     let mut snap = AppSnapshot::default();
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
@@ -420,6 +421,7 @@ fn main() -> Result<()> {
                         }
                         island.timer_active = true;
                         island.timer_running = true;
+                        island.expanded = false;
                         island.last_timer_tick = Instant::now();
                     } else {
                         island.timer_running = !island.timer_running;
@@ -431,6 +433,7 @@ fn main() -> Result<()> {
                     island.timer_remaining_sec = sec;
                     island.timer_active = true;
                     island.timer_running = true;
+                    island.expanded = false;
                     island.last_timer_tick = Instant::now();
                     island.dirty = true;
                 }
@@ -640,6 +643,11 @@ fn main() -> Result<()> {
                     recent.insert(0, path);
                     recent.truncate(12);
                     let _ = cfg_store.save();
+                }
+                AppAction::LaunchpadAddFiles(paths) => {
+                    if moonisle_win32::app_index::add_dropped_shortcuts(&paths) > 0 {
+                        island.reload_launchpad_apps();
+                    }
                 }
                 AppAction::SaveConfig => {
                     let _ = cfg_store.save();

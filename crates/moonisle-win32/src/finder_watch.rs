@@ -1,4 +1,5 @@
 use parking_lot::Mutex;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -26,6 +27,7 @@ pub struct FinderBar {
 
 struct WatchState {
     bar: FinderBar,
+    install_dir: Option<PathBuf>,
     changed: bool,
     last_scan: Instant,
 }
@@ -38,21 +40,22 @@ fn state() -> &'static Mutex<WatchState> {
     STATE.get_or_init(|| {
         Mutex::new(WatchState {
             bar: FinderBar::default(),
+            install_dir: None,
             changed: true,
             last_scan: Instant::now() - RESCAN_INTERVAL,
         })
     })
 }
 
-fn process_is_finder(hwnd: HWND) -> bool {
+fn finder_dir_of(hwnd: HWND) -> Option<PathBuf> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return false;
+            return None;
         }
         let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
+            return None;
         };
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
@@ -63,22 +66,31 @@ fn process_is_finder(hwnd: HWND) -> bool {
             &mut len,
         );
         let _ = CloseHandle(process);
-        result.is_ok()
-            && String::from_utf16_lossy(&path[..len as usize])
-                .to_ascii_lowercase()
-                .contains("mydockfinder")
+        if result.is_err() {
+            return None;
+        }
+        let exe = String::from_utf16_lossy(&path[..len as usize]);
+        if exe.to_ascii_lowercase().contains("mydockfinder") {
+            PathBuf::from(exe).parent().map(|p| p.to_path_buf())
+        } else {
+            None
+        }
     }
 }
 
 struct EnumContext {
     best: Option<(i32, FinderBar)>,
+    install_dir: Option<PathBuf>,
 }
 
 unsafe extern "system" fn enum_window(hwnd: HWND, data: LPARAM) -> BOOL {
     unsafe {
         let ctx = &mut *(data.0 as *mut EnumContext);
-        if !process_is_finder(hwnd) {
+        let Some(dir) = finder_dir_of(hwnd) else {
             return BOOL(1);
+        };
+        if ctx.install_dir.is_none() {
+            ctx.install_dir = Some(dir);
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err() {
@@ -103,12 +115,12 @@ unsafe extern "system" fn enum_window(hwnd: HWND, data: LPARAM) -> BOOL {
     }
 }
 
-fn enumerate_finder_bar() -> FinderBar {
-    let mut ctx = EnumContext { best: None };
+fn enumerate_finder_bar() -> (FinderBar, Option<PathBuf>) {
+    let mut ctx = EnumContext { best: None, install_dir: None };
     unsafe {
         let _ = EnumWindows(Some(enum_window), LPARAM(&mut ctx as *mut EnumContext as isize));
     }
-    ctx.best.map(|(_, bar)| bar).unwrap_or_default()
+    (ctx.best.map(|(_, bar)| bar).unwrap_or_default(), ctx.install_dir)
 }
 
 fn same_bar(a: FinderBar, b: FinderBar) -> bool {
@@ -140,9 +152,12 @@ unsafe extern "system" fn finder_winevent_proc(
 }
 
 fn run_scan_and_update() {
-    let next = enumerate_finder_bar();
+    let (next, dir) = enumerate_finder_bar();
     let mut st = state().lock();
     st.last_scan = Instant::now();
+    if dir.is_some() {
+        st.install_dir = dir;
+    }
     if !same_bar(st.bar, next) {
         st.bar = next;
         st.changed = true;
@@ -208,6 +223,12 @@ fn ensure_hook_thread() {
 pub fn finder_bar_snapshot() -> FinderBar {
     ensure_hook_thread();
     state().lock().bar
+}
+
+/// Returns the detected MyDockFinder installation directory, if running.
+pub fn finder_install_dir() -> Option<PathBuf> {
+    ensure_hook_thread();
+    state().lock().install_dir.clone()
 }
 
 /// Returns true once after the snapshot changes due to a window event or fallback rescan.
