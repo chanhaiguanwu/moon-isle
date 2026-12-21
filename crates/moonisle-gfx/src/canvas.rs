@@ -14,6 +14,15 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
+
+/// Phosphor-inspired icon rendering styles. The paths are hand-drawn here;
+/// no Phosphor font or image assets are bundled. Phosphor Icons are MIT licensed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhosphorWeight {
+    Regular,
+    Fill,
+    Duotone,
+}
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -752,131 +761,74 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
-    /// Clean vector icons for Dynamic Island icon-only tabs (28x28 hit area, 15px glyph).
-    pub fn draw_island_tab_icon(&self, tab_id: &str, r: RectF, color: Color) {
-        let cx = r.cx();
-        let cy = r.cy();
-        match tab_id {
-            "media" => {
-                // Beamed eighth note
-                self.draw_line(cx - 2.0, cy - 5.5, cx + 5.0, cy - 7.0, color, 1.8);
-                self.draw_line(cx - 2.0, cy - 5.5, cx - 2.0, cy + 4.5, color, 1.5);
-                self.draw_line(cx + 5.0, cy - 7.0, cx + 5.0, cy + 2.8, color, 1.5);
-                self.fill_circle(cx - 4.0, cy + 4.5, 2.2, color);
-                self.fill_circle(cx + 3.0, cy + 2.8, 2.2, color);
+    /// Draw a Phosphor-inspired glyph on a 24-unit coordinate grid, scaled to `r`.
+    /// Icon shapes are original Direct2D paths inspired by the Phosphor family.
+    pub fn draw_phosphor_icon(&self, kind: &str, r: RectF, color: Color, weight: PhosphorWeight) {
+        if r.w <= 0.0 || r.h <= 0.0 { return; }
+        let scale = (r.w.min(r.h) / 24.0).max(0.01);
+        let cx = r.cx(); let cy = r.cy();
+        let p = |x: f32, y: f32| (cx + x * scale, cy + y * scale);
+        let sw = 1.5 * scale;
+        let muted = color.with_alpha(color.a * 0.28);
+        let line = |this: &Self, a: (f32, f32), b: (f32, f32), c: Color| {
+            this.draw_line(a.0, a.1, b.0, b.1, c, sw);
+            // Round endpoint dots give the thin strokes the Phosphor round-cap feel.
+            this.fill_circle(a.0, a.1, sw * 0.5, c);
+            this.fill_circle(b.0, b.1, sw * 0.5, c);
+        };
+        let outline_circle = |this: &Self, x: f32, y: f32, rad: f32, c: Color| this.stroke_circle(cx + x*scale, cy + y*scale, rad*scale, c, sw);
+        let fill_circle = |this: &Self, x: f32, y: f32, rad: f32, c: Color| this.fill_circle(cx + x*scale, cy + y*scale, rad*scale, c);
+        match kind {
+            "music-notes" | "media" => {
+                if weight == PhosphorWeight::Fill {
+                    line(self, p(-2.0,-5.0), p(6.0,-7.0), color); line(self,p(-2.0,-5.0),p(-2.0,3.0),color); line(self,p(6.0,-7.0),p(6.0,1.0),color); fill_circle(self,-4.0,4.0,2.6,color); fill_circle(self,4.0,2.0,2.6,color);
+                } else {
+                    line(self,p(-2.0,-5.0),p(6.0,-7.0),color); line(self,p(-2.0,-5.0),p(-2.0,3.0),color); line(self,p(6.0,-7.0),p(6.0,1.0),color); outline_circle(self,-4.0,4.0,2.1,color); outline_circle(self,4.0,2.0,2.1,color);
+                }
             }
-            "focus" => {
-                // Clock icon
-                self.stroke_circle(cx, cy, 6.2, color, 1.5);
-                self.draw_line(cx, cy, cx, cy - 3.6, color, 1.5);
-                self.draw_line(cx, cy, cx + 2.8, cy + 1.6, color, 1.5);
+            "timer" | "focus" => {
+                if weight == PhosphorWeight::Fill { fill_circle(self,0.0,1.0,8.0,muted); }
+                outline_circle(self,0.0,1.0,7.0,color);
+                line(self,p(-3.0,-9.0),p(3.0,-9.0),color); line(self,p(0.0,-9.0),p(0.0,-6.0),color);
+                line(self,p(0.0,1.0),p(0.0,-3.0),color); line(self,p(0.0,1.0),p(3.0,3.0),color);
+                line(self,p(5.0,-7.0),p(7.0,-9.0),color);
             }
-            "notif" => {
-                // Minimal bell
-                self.stroke_circle(cx, cy - 1.0, 4.2, color, 1.5);
-                self.draw_line(cx - 5.8, cy + 3.2, cx + 5.8, cy + 3.2, color, 1.6);
-                self.fill_circle(cx, cy + 5.6, 1.3, color);
+            "bell" | "notif" => {
+                if weight == PhosphorWeight::Fill { self.fill_triangle(p(-9.0,5.0),p(-6.0,-3.0),p(0.0,-9.0),muted); self.fill_triangle(p(9.0,5.0),p(0.0,-9.0),p(6.0,-3.0),muted); }
+                line(self,p(-9.0,5.0),p(9.0,5.0),color); line(self,p(-9.0,5.0),p(-7.0,2.0),color); line(self,p(-7.0,2.0),p(-6.0,-4.0),color); outline_circle(self,0.0,7.0,1.4,color); line(self,p(-3.0,-9.0),p(3.0,-9.0),color);
             }
-            "shelf" => {
-                // Inbox tray
-                self.stroke_rounded_rect(RectF::new(cx - 6.0, cy - 5.2, 12.0, 10.4), 2.4, color, 1.5);
-                self.draw_line(cx - 6.0, cy + 0.5, cx - 2.2, cy + 0.5, color, 1.4);
-                self.draw_line(cx - 2.2, cy + 0.5, cx - 1.0, cy + 2.4, color, 1.4);
-                self.draw_line(cx - 1.0, cy + 2.4, cx + 1.0, cy + 2.4, color, 1.4);
-                self.draw_line(cx + 1.0, cy + 2.4, cx + 2.2, cy + 0.5, color, 1.4);
-                self.draw_line(cx + 2.2, cy + 0.5, cx + 6.0, cy + 0.5, color, 1.4);
+            "folder" | "shelf" => {
+                self.stroke_rounded_rect(RectF::new(cx-10.0*scale,cy-6.0*scale,20.0*scale,13.0*scale),2.0*scale,color,sw); line(self,p(-10.0,-4.0),p(-2.0,-4.0),color); line(self,p(-2.0,-4.0),p(0.0,-2.0),color); if weight==PhosphorWeight::Duotone { self.fill_rounded_rect(RectF::new(cx-8.0*scale,cy-2.0*scale,16.0*scale,7.0*scale),1.2*scale,muted); }
             }
-            "ai" => {
-                // Four-point sparkle diamond
-                self.fill_triangle((cx, cy - 6.5), (cx + 2.0, cy), (cx - 2.0, cy), color);
-                self.fill_triangle((cx, cy + 6.5), (cx + 2.0, cy), (cx - 2.0, cy), color);
-                self.fill_triangle((cx - 6.5, cy), (cx, cy - 2.0), (cx, cy + 2.0), color);
-                self.fill_triangle((cx + 6.5, cy), (cx, cy - 2.0), (cx, cy + 2.0), color);
-            }
-            _ => {
-                // Lightning bolt ("quick")
-                self.draw_line(cx + 1.5, cy - 6.5, cx - 3.8, cy + 0.6, color, 1.7);
-                self.draw_line(cx - 3.8, cy + 0.6, cx + 0.6, cy + 0.6, color, 1.7);
-                self.draw_line(cx + 0.6, cy + 0.6, cx - 1.5, cy + 6.5, color, 1.7);
-                self.draw_line(cx - 1.5, cy + 6.5, cx + 3.8, cy - 0.6, color, 1.7);
-                self.draw_line(cx + 3.8, cy - 0.6, cx - 0.6, cy - 0.6, color, 1.7);
-            }
+            "note" => { self.stroke_rounded_rect(RectF::new(cx-7.0*scale,cy-9.0*scale,14.0*scale,18.0*scale),1.5*scale,color,sw); line(self,p(-3.0,-3.0),p(3.0,-3.0),color); line(self,p(-3.0,1.0),p(3.0,1.0),color); line(self,p(-3.0,5.0),p(1.0,5.0),color); }
+            "sparkle" | "ai" => { let a=p(0.0,-10.0);let b=p(2.0,-2.0);let c=p(10.0,0.0);let d=p(2.0,2.0);let e=p(0.0,10.0);let f=p(-2.0,2.0);let g=p(-10.0,0.0);let h=p(-2.0,-2.0); if weight==PhosphorWeight::Fill { self.fill_triangle(a,b,h,color);self.fill_triangle(b,c,d,color);self.fill_triangle(d,e,f,color);self.fill_triangle(f,g,h,color); } else { for (u,v) in [(a,b),(b,c),(c,d),(d,e),(e,f),(f,g),(g,h),(h,a)] { line(self,u,v,color); } } }
+            "grid-four" | "grid" => { for (x,y) in [(-5.0,-5.0),(5.0,-5.0),(-5.0,5.0),(5.0,5.0)] { let rr=RectF::new(cx+(x-3.0)*scale,cy+(y-3.0)*scale,6.0*scale,6.0*scale); if weight==PhosphorWeight::Regular { self.stroke_rounded_rect(rr,1.4*scale,color,sw); } else { self.fill_rounded_rect(rr,1.4*scale,if weight==PhosphorWeight::Duotone && x>0.0 {muted}else{color}); } } }
+            "play" => self.fill_triangle(p(-5.0,-8.0),p(-5.0,8.0),p(7.0,0.0),color),
+            "pause" => { self.fill_rounded_rect(RectF::new(cx-6.0*scale,cy-8.0*scale,4.0*scale,16.0*scale),1.5*scale,color); self.fill_rounded_rect(RectF::new(cx+2.0*scale,cy-8.0*scale,4.0*scale,16.0*scale),1.5*scale,color); },
+            "skip-back" | "prev" => { self.fill_rounded_rect(RectF::new(cx-8.0*scale,cy-8.0*scale,2.0*scale,16.0*scale),scale,color); self.fill_triangle(p(-4.0,0.0),p(6.0,-7.0),p(6.0,7.0),color); },
+            "skip-forward" | "next" => { self.fill_triangle(p(4.0,0.0),p(-6.0,-7.0),p(-6.0,7.0),color); self.fill_rounded_rect(RectF::new(cx+6.0*scale,cy-8.0*scale,2.0*scale,16.0*scale),scale,color); },
+            "speaker-high" | "volume" | "speaker-slash" | "muted" => { self.fill_rounded_rect(RectF::new(cx-10.0*scale,cy-3.0*scale,4.0*scale,6.0*scale),scale,color); self.fill_triangle(p(-7.0,-3.0),p(1.0,-9.0),p(1.0,9.0),color); if kind=="speaker-slash" || kind=="muted" { line(self,p(4.0,-5.0),p(10.0,5.0),color);line(self,p(10.0,-5.0),p(4.0,5.0),color); } else { for (dx,dy) in [(4.0,4.0),(7.0,7.0)] { line(self,p(2.0,-dy),p(dx,0.0),color);line(self,p(dx,0.0),p(2.0,dy),color); } } }
+            "sun" => { outline_circle(self,0.0,0.0,4.0,color); for (a,b) in [((0.0,-10.0),(0.0,-7.0)),((0.0,7.0),(0.0,10.0)),((-10.0,0.0),(-7.0,0.0)),((7.0,0.0),(10.0,0.0)),((-7.0,-7.0),(-5.0,-5.0)),((7.0,7.0),(5.0,5.0)),((7.0,-7.0),(5.0,-5.0)),((-7.0,7.0),(-5.0,5.0))] { line(self,p(a.0,a.1),p(b.0,b.1),color); } }
+            "lightning" => { self.fill_triangle(p(2.0,-10.0),p(-6.0,1.0),p(1.0,1.0),color); self.fill_triangle(p(1.0,-1.0),p(6.0,-1.0),p(-2.0,10.0),color); }
+            "wifi" => { outline_circle(self,0.0,7.0,1.5,color); for (a,b) in [(3.0,5.0),(6.0,8.0),(9.0,11.0)] { line(self,p(-a,7.0-b),p(0.0,7.0-b*0.55),color);line(self,p(0.0,7.0-b*0.55),p(a,7.0-b),color); } }
+            "gear" => { outline_circle(self,0.0,0.0,7.0,color); outline_circle(self,0.0,0.0,2.5,color); for (x,y) in [(0.0,-10.0),(0.0,10.0),(-10.0,0.0),(10.0,0.0)] { line(self,p(x*0.7,y*0.7),p(x,y),color); } }
+            "magnifying-glass" | "search" => { outline_circle(self,-2.0,-2.0,6.0,color); line(self,p(2.0,2.0),p(8.0,8.0),color); }
+            "x" | "close" => { line(self,p(-6.0,-6.0),p(6.0,6.0),color);line(self,p(6.0,-6.0),p(-6.0,6.0),color); }
+            "check" => { line(self,p(-8.0,0.0),p(-2.0,6.0),color);line(self,p(-2.0,6.0),p(9.0,-7.0),color); }
+            _ => {}
         }
+    }
+
+    /// Regular weight tab icons on the shared 24-unit grid.
+    pub fn draw_island_tab_icon(&self, tab_id: &str, r: RectF, color: Color) {
+        let kind = match tab_id { "media" => "music-notes", "focus" => "timer", "notif" => "bell", "shelf" => "folder", "ai" => "sparkle", _ => "lightning" };
+        self.draw_phosphor_icon(kind, r, color, PhosphorWeight::Regular);
     }
 
     /// Clean vector icons for media transport controls (prev / next / play / pause / volume / muted).
     pub fn draw_transport_icon(&self, kind: &str, r: RectF, color: Color) {
-        let cx = r.cx();
-        let cy = r.cy();
-        match kind {
-            "prev" => {
-                self.fill_rounded_rect(RectF::new(cx - 7.5, cy - 6.0, 2.2, 12.0), 1.1, color);
-                self.fill_triangle(
-                    (cx - 4.2, cy),
-                    (cx + 6.5, cy - 6.2),
-                    (cx + 6.5, cy + 6.2),
-                    color,
-                );
-            }
-            "next" => {
-                self.fill_triangle(
-                    (cx + 4.2, cy),
-                    (cx - 6.5, cy - 6.2),
-                    (cx - 6.5, cy + 6.2),
-                    color,
-                );
-                self.fill_rounded_rect(RectF::new(cx + 5.3, cy - 6.0, 2.2, 12.0), 1.1, color);
-            }
-            "pause" => {
-                self.fill_rounded_rect(RectF::new(cx - 5.2, cy - 6.2, 3.4, 12.4), 1.6, color);
-                self.fill_rounded_rect(RectF::new(cx + 1.8, cy - 6.2, 3.4, 12.4), 1.6, color);
-            }
-            "play" => {
-                self.fill_triangle(
-                    (cx - 4.2, cy - 6.8),
-                    (cx - 4.2, cy + 6.8),
-                    (cx + 6.8, cy),
-                    color,
-                );
-            }
-            "volume" => {
-                self.fill_rounded_rect(RectF::new(cx - 7.0, cy - 2.6, 3.2, 5.2), 1.0, color);
-                self.fill_triangle(
-                    (cx - 4.5, cy - 2.6),
-                    (cx + 0.5, cy - 6.2),
-                    (cx + 0.5, cy + 6.2),
-                    color,
-                );
-                self.fill_triangle(
-                    (cx - 4.5, cy + 2.6),
-                    (cx - 4.5, cy - 2.6),
-                    (cx + 0.5, cy + 6.2),
-                    color,
-                );
-                self.draw_line(cx + 3.4, cy - 3.2, cx + 4.8, cy, color, 1.5);
-                self.draw_line(cx + 4.8, cy, cx + 3.4, cy + 3.2, color, 1.5);
-                self.draw_line(cx + 6.0, cy - 5.0, cx + 7.6, cy, color, 1.4);
-                self.draw_line(cx + 7.6, cy, cx + 6.0, cy + 5.0, color, 1.4);
-            }
-            "muted" => {
-                self.fill_rounded_rect(RectF::new(cx - 7.0, cy - 2.6, 3.2, 5.2), 1.0, color);
-                self.fill_triangle(
-                    (cx - 4.5, cy - 2.6),
-                    (cx + 0.5, cy - 6.2),
-                    (cx + 0.5, cy + 6.2),
-                    color,
-                );
-                self.fill_triangle(
-                    (cx - 4.5, cy + 2.6),
-                    (cx - 4.5, cy - 2.6),
-                    (cx + 0.5, cy + 6.2),
-                    color,
-                );
-                self.draw_line(cx + 2.8, cy - 3.2, cx + 8.0, cy + 3.2, color, 1.7);
-                self.draw_line(cx + 8.0, cy - 3.2, cx + 2.8, cy + 3.2, color, 1.7);
-            }
-            _ => {}
-        }
+        let icon = match kind { "prev" => "skip-back", "next" => "skip-forward", other => other };
+        self.draw_phosphor_icon(icon, r, color, PhosphorWeight::Fill);
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Color) {
