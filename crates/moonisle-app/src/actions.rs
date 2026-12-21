@@ -4,10 +4,16 @@ pub enum AppAction {
     // Dynamic Island
     IslandTimerToggle,
     IslandTimerReset(u32),
+    IslandTimerCancel,
     IslandShelfAdd(Vec<String>),
     IslandShelfRemove(usize),
     IslandShelfClear,
     IslandShelfDragOut(String),
+    IslandLanAccept(u64),
+    IslandLanReject(u64),
+    IslandLanSendMenu(String),
+    IslandLanSend { path: String, addr: std::net::SocketAddr },
+    IslandOpenFolder(String),
 
     // Media & Audio
     MediaControl(&'static str),

@@ -5,6 +5,7 @@ pub mod drag_drop;
 pub mod finder_watch;
 pub mod icons;
 pub mod keyhook;
+pub mod lan_share;
 pub mod media;
 pub mod net_stats;
 pub mod notifications;

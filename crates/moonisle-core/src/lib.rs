@@ -5,4 +5,5 @@ pub mod island_model;
 pub mod logger;
 pub mod lunar;
 pub mod launchpad;
+pub mod lan_model;
 pub mod state;

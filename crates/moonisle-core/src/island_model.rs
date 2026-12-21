@@ -4,6 +4,7 @@ use crate::state::IslandRuntimeState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityKind {
     Call,
+    LanTransfer,
     Timer,
     Privacy,
     Media,
@@ -18,7 +19,7 @@ pub enum ActivityKind {
 impl ActivityKind {
     pub fn priority(self) -> u8 {
         match self {
-            Self::Call => 100,
+            Self::Call | Self::LanTransfer => 100,
             Self::Timer => 90,
             Self::Privacy => 85,
             Self::Media => 60,
