@@ -455,8 +455,25 @@ impl DynamicIslandView {
         let mut hits = Vec::new();
         let mut tab_hits = Vec::new();
 
+        // Pre-scaled cover tiers (2x for HiDPI): expanded art is 56px,
+        // compact wing art is 22px. Cached per cover URL, so a track change
+        // is the only invalidation; morph frames blit near-final size
+        // instead of re-resampling the 160px source every frame.
         let sharp_cover = if !st.media.cover_url.is_empty() {
             gpu.get_cached_bitmap(&format!("cover:sharp:{}", st.media.cover_url))
+                .and_then(|src| {
+                    let (tier, px) = if is_expanded {
+                        ("expanded", 112)
+                    } else {
+                        ("compact", 44)
+                    };
+                    gpu.get_or_create_prescaled(
+                        &format!("cover:art:{}:{tier}", st.media.cover_url),
+                        &src,
+                        px,
+                    )
+                    .or(Some(src))
+                })
         } else {
             None
         };
@@ -485,7 +502,13 @@ impl DynamicIslandView {
             let slate_dim = Color::rgb_u8(163, 173, 192, 1.0);
             let ink_dark = Color::rgb_u8(20, 27, 43, 1.0);
 
-            let radius = if is_expanded { 30.0 } else { ph * 0.5 };
+            // Corner radius interpolates continuously with pill height
+            // (capsule ph/2 -> expanded card 30) instead of snapping at the
+            // expanded threshold mid-morph.
+            let morph_t = ((ph - 30.0) / 160.0).clamp(0.0, 1.0);
+            // 32 (not 30): continuous corners read slightly smaller at the
+            // same numeric radius, so compensate +2.
+            let radius = (ph * 0.5) * (1.0 - morph_t) + 32.0 * morph_t;
             // Soft drop shadow
             c.fill_rounded_rect(
                 RectF::new(pill.x - 2.0, pill.y + 4.0, pill.w + 4.0, pill.h + 2.0),
@@ -647,7 +670,7 @@ impl DynamicIslandView {
                 // Row 1: 56x56 Cover + Serif Title/Artist + 28x28 Icon Tabs + 4-bar Moon-White Equalizer
                 let art = RectF::new(inner_x, pill.y + pad_top, 56.0, 56.0);
                 if let Some(ref bmp) = sharp_cover {
-                    c.fill_rounded_bitmap_cover(art, 10.0, bmp);
+                    c.fill_rounded_bitmap_cover(art, 11.0, bmp);
                 } else {
                     c.fill_gradient_rounded_rect(
                         art,
@@ -657,7 +680,7 @@ impl DynamicIslandView {
                     );
                     c.fill_circle(art.cx() + 8.0, art.cy() - 8.0, 11.0, moon.with_alpha(0.75));
                 }
-                c.stroke_rounded_rect(art, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.18), 1.0);
+                c.stroke_rounded_rect(art, 11.0, Color::rgba(1.0, 1.0, 1.0, 0.18), 1.0);
 
                 // Right-aligned equalizer (4 bars) + icon tabs (28x28 each)
                 let eq_w = 22.0;
