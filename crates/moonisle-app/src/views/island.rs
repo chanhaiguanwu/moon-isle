@@ -1,13 +1,14 @@
 use crate::actions::AppAction;
 use moonisle_core::config::MacDeskConfig;
 use moonisle_core::dock_metrics::Spring;
-use moonisle_core::island_model::{get_visible_tabs, is_island_visible, resolve_compact_slot};
+use moonisle_core::island_model::{get_visible_tabs, is_island_visible, resolve_activities, resolve_compact_slot, ActivityKind};
 use moonisle_core::state::{AppSnapshot, IslandRuntimeState, MediaState};
 use moonisle_gfx::canvas::{GlassCanvas, RectF};
 use moonisle_gfx::device::{GpuDevice, TextAlign, TextWeight};
 use moonisle_gfx::surface::{ComposedWindow, MouseButton, WindowEvent, WindowSpec};
 use moonisle_gfx::theme::{Color, Theme};
 use moonisle_gfx::widgets_ui::draw_pill_button;
+use moonisle_win32::finder_watch::{finder_bar_snapshot, take_finder_bar_changed};
 use std::path::Path;
 use std::time::Instant;
 
@@ -46,11 +47,17 @@ pub struct DynamicIslandView {
     wave_phase: f32,
     last_wave_tick: Instant,
     last_topmost_tick: Instant,
+    finder_was_visible: bool,
     media_clock_key: String,
     media_anchor_pos: f64,
     media_anchor_at: Instant,
     media_render_pos: f64,
     pill_rect: RectF,
+    bubble_rect: RectF,
+    bubble_spring: Spring,
+    secondary_activity: Option<moonisle_core::island_model::CompactSlot>,
+    manual_override: Option<ActivityKind>,
+    activity_signature: Vec<ActivityKind>,
     hits: Vec<Hit>,
     tab_hits: Vec<(RectF, String)>,
     hover_pos: Option<(f32, f32)>,
@@ -58,7 +65,7 @@ pub struct DynamicIslandView {
 }
 
 impl DynamicIslandView {
-    const WIN_W: i32 = 460;
+    const WIN_W: i32 = 560;
     const WIN_H_COMPACT: i32 = 42;
     const WIN_H_EXPANDED: i32 = 256;
     const WIN_H_EXPANDED_TALL: i32 = 348;
@@ -98,11 +105,17 @@ impl DynamicIslandView {
             wave_phase: 0.0,
             last_wave_tick: Instant::now(),
             last_topmost_tick: Instant::now(),
+            finder_was_visible: false,
             media_clock_key: String::new(),
             media_anchor_pos: 0.0,
             media_anchor_at: Instant::now(),
             media_render_pos: 0.0,
             pill_rect: RectF::new(191.5, 2.0, 77.0, 30.0),
+            bubble_rect: RectF::new(0.0, 0.0, 0.0, 0.0),
+            bubble_spring: Spring::new(0.0, 180.0, 16.0),
+            secondary_activity: None,
+            manual_override: None,
+            activity_signature: Vec::new(),
             hits: Vec::new(),
             tab_hits: Vec::new(),
             hover_pos: None,
@@ -138,7 +151,8 @@ impl DynamicIslandView {
         let win_ly = self.win.y as f32 / scale;
         let lx = gx - win_lx;
         let ly = gy - win_ly;
-        let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly);
+        let inside = self.pill_rect.inset(-4.0, -2.0).contains(lx, ly)
+            || self.bubble_rect.inset(-4.0, -4.0).contains(lx, ly);
         self.win.set_click_through(!inside);
     }
 
@@ -147,6 +161,7 @@ impl DynamicIslandView {
         let lx = gx_phys as f32 / scale - self.win.x as f32 / scale;
         let ly = gy_phys as f32 / scale - self.win.y as f32 / scale;
         self.pill_rect.inset(-4.0, -4.0).contains(lx, ly)
+            || self.bubble_rect.inset(-4.0, -4.0).contains(lx, ly)
     }
 
     pub fn handle_events(&mut self, actions: &mut Vec<AppAction>) -> Option<bool> {
@@ -169,6 +184,14 @@ impl DynamicIslandView {
                     y,
                     button: MouseButton::Left,
                 } => {
+                    if self.bubble_rect.contains(x, y) {
+                        if let Some(activity) = &self.secondary_activity {
+                            self.manual_override = Some(activity.kind.clone());
+                            if self.expanded { self.active_tab = activity.tab.clone(); }
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
                     if !self.pill_rect.contains(x, y) {
                         if self.expanded {
                             self.expanded = false;
@@ -282,9 +305,42 @@ impl DynamicIslandView {
         }
 
         let st = self.runtime_state(cfg, snap);
-        let slot = resolve_compact_slot(&cfg.island, &st);
-        // Periodically re-assert TOPMOST without stealing focus so other topmost bars (e.g. MyDockFinder) never cover the island
-        if self.last_topmost_tick.elapsed() >= std::time::Duration::from_millis(900) {
+        let activities = resolve_activities(&cfg.island, &st);
+        let signature: Vec<_> = activities.iter().map(|a| a.kind.clone()).collect();
+        if signature != self.activity_signature {
+            self.activity_signature = signature;
+            self.manual_override = None;
+            self.dirty = true;
+        }
+        let primary_index = self.manual_override.as_ref()
+            .and_then(|kind| activities.iter().position(|a| &a.kind == kind))
+            .unwrap_or(0);
+        let slot = activities.get(primary_index).cloned()
+            .unwrap_or_else(|| resolve_compact_slot(&cfg.island, &st));
+        let next_secondary = activities.iter().enumerate()
+            .find(|(i, _)| *i != primary_index)
+            .map(|(_, activity)| activity.clone());
+        // Keep at most one secondary activity visible; lower ranked items remain queued in the model.
+        let has_secondary = next_secondary.is_some();
+        if has_secondary { self.secondary_activity = next_secondary; }
+        self.bubble_spring.stiffness = 180.0;
+        self.bubble_spring.damping = 16.0;
+        self.bubble_spring.set_target(if has_secondary && self.osd_banner.is_none() { 1.0 } else { 0.0 });
+        if self.bubble_spring.step(dt) { self.dirty = true; animating = true; }
+        if self.bubble_spring.value < 0.02 && self.bubble_spring.target == 0.0 {
+            self.secondary_activity = None;
+        }
+        let finder = finder_bar_snapshot();
+        let finder_changed = take_finder_bar_changed();
+        if finder_changed { self.dirty = true; }
+        if finder.visible {
+            if finder_changed || !self.finder_was_visible { self.win.bring_to_topmost(); }
+            self.finder_was_visible = true;
+        } else {
+            self.finder_was_visible = false;
+        }
+        // Keep the fallback watchdog only when Finder is unavailable.
+        if !finder.visible && self.last_topmost_tick.elapsed() >= std::time::Duration::from_millis(900) {
             self.last_topmost_tick = Instant::now();
             self.win.bring_to_topmost();
         }
@@ -401,11 +457,15 @@ impl DynamicIslandView {
                 self.dirty = true;
             }
         }
-        let target_y = match cfg.island.placement.as_str() {
+        let finder = finder_bar_snapshot();
+        let fallback_y = match cfg.island.placement.as_str() {
             "below" => 34,
             "notch" => 0,
             _ => 2,
         };
+        let target_y = if finder.visible {
+            finder.rect.top + ((finder.rect.bottom - finder.rect.top) - (30.0 * self.win.dpi_scale) as i32) / 2
+        } else { fallback_y };
         let detail_open =
             self.expanded && self.active_tab == "notif" && self.notif_selected.is_some();
         let need_tall = self.expanded || self.h_spring.value > 38.0;
@@ -424,10 +484,19 @@ impl DynamicIslandView {
             target_win_h,
         );
         self.win.show();
-        self.win.bring_to_topmost();
 
         let st = self.runtime_state(cfg, snap);
-        let slot = resolve_compact_slot(&cfg.island, &st);
+        let activities = resolve_activities(&cfg.island, &st);
+        let primary_index = self.manual_override.as_ref()
+            .and_then(|kind| activities.iter().position(|a| &a.kind == kind))
+            .unwrap_or(0);
+        let slot = activities.get(primary_index).cloned()
+            .unwrap_or_else(|| resolve_compact_slot(&cfg.island, &st));
+        let secondary = activities.iter().enumerate()
+            .find(|(i, _)| *i != primary_index)
+            .map(|(_, activity)| activity.clone())
+            .or_else(|| self.secondary_activity.clone())
+            .filter(|_| self.osd_banner.is_none() && self.bubble_spring.value > 0.02);
         let tabs = get_visible_tabs(&cfg.island);
         if !tabs.iter().any(|t| t.id == self.active_tab) {
             if let Some(first) = tabs.first() {
@@ -441,6 +510,10 @@ impl DynamicIslandView {
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
         self.pill_rect = pill;
+        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(34.0, 44.0);
+        let bubble_x = pill.right() + 8.0 - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
+        let bubble = RectF::new(bubble_x, pill.y, bubble_d, bubble_d);
+        self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
 
         let is_expanded = self.expanded && ph > 90.0;
         let osd_opt = self.osd_banner.clone();
@@ -565,6 +638,34 @@ impl DynamicIslandView {
                 c.fill_rounded_rect(pill, radius, Color::rgba(0.0, 0.0, 0.0, 1.0));
             }
 
+            if let Some(activity) = secondary.as_ref() {
+                let progress = self.bubble_spring.value.clamp(0.0, 1.0);
+                if progress < 0.96 {
+                    let neck_half = (bubble_d * 0.28 * (1.0 - progress)).max(1.0);
+                    c.fill_liquid_neck(pill.right() - 1.0, self.bubble_rect.cx(), self.bubble_rect.cy(), neck_half, Color::rgba(0.0, 0.0, 0.0, 1.0));
+                }
+                let radius = bubble_d * 0.5 * progress;
+                c.fill_circle(self.bubble_rect.cx(), self.bubble_rect.cy(), radius, Color::rgba(0.0, 0.0, 0.0, 1.0));
+                if progress > 0.55 {
+                    if activity.kind == ActivityKind::Media && !st.media.cover_url.is_empty() {
+                        if let Some(ref bmp) = sharp_cover {
+                            let art = RectF::new(self.bubble_rect.cx() - radius * 0.68, self.bubble_rect.cy() - radius * 0.68, radius * 1.36, radius * 1.36);
+                            c.fill_rounded_bitmap_cover(art, art.w * 0.5, bmp);
+                        } else {
+                            c.draw_island_tab_icon("media", self.bubble_rect, moon);
+                        }
+                    } else if activity.kind == ActivityKind::Media {
+                        c.draw_island_tab_icon("media", self.bubble_rect, moon);
+                    } else if activity.kind == ActivityKind::Timer {
+                        c.fill_circle(self.bubble_rect.cx() - 8.0, self.bubble_rect.cy(), 3.0, theme.accent);
+                        let mins = activity.badge_text.split(':').next().unwrap_or("0");
+                        c.draw_text(mins, RectF::new(self.bubble_rect.x + 11.0, self.bubble_rect.y, bubble_d - 12.0, bubble_d), 10.0, TextWeight::Bold, moon, TextAlign::Center);
+                    } else {
+                        c.draw_island_tab_icon(&activity.tab, self.bubble_rect, moon);
+                    }
+                }
+            }
+
             let white = Color::rgba(0.98, 0.98, 1.0, 0.96);
             let muted = Color::rgba(0.86, 0.88, 0.94, 0.68);
 
@@ -642,6 +743,7 @@ impl DynamicIslandView {
                         slot.badge_text.clone()
                     };
                     if slot.slot != "media" && slot.slot != "idle" {
+                        let text_left = 26.0;
                         c.draw_text(
                             &text,
                             RectF::new(

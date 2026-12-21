@@ -1,8 +1,39 @@
 use crate::config::IslandConfig;
 use crate::state::IslandRuntimeState;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActivityKind {
+    Call,
+    Timer,
+    Privacy,
+    Media,
+    Notification,
+    Shelf,
+    AiQuota,
+    Note,
+    KeepAwake,
+    Net,
+}
+
+impl ActivityKind {
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Call => 100,
+            Self::Timer => 90,
+            Self::Privacy => 85,
+            Self::Media => 60,
+            Self::Notification => 40,
+            Self::Note => 35,
+            Self::Shelf => 30,
+            Self::AiQuota => 25,
+            Self::KeepAwake | Self::Net => 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompactSlot {
+    pub kind: ActivityKind,
     pub slot: String,
     pub width: f32,
     pub tab: String,
@@ -111,7 +142,8 @@ fn estimate_compact_text_px(text: &str) -> f32 {
         .sum()
 }
 
-pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> CompactSlot {
+pub fn resolve_activities(cfg: &IslandConfig, st: &IslandRuntimeState) -> Vec<CompactSlot> {
+    let mut found: Vec<(usize, CompactSlot)> = Vec::new();
     for id in &cfg.order {
         let mod_cfg = match id.as_str() {
             "media" => &cfg.modules.media,
@@ -127,6 +159,7 @@ pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> Comp
             continue;
         }
 
+        let order_index = cfg.order.iter().position(|entry| entry == id).unwrap_or(usize::MAX);
         match id.as_str() {
             "media" if st.media.active && !st.media.title.is_empty() => {
                 let badge_text = if st.media.lyric_cur.is_empty() {
@@ -135,24 +168,26 @@ pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> Comp
                     st.media.lyric_cur.clone()
                 };
                 let width = (estimate_compact_text_px(&badge_text) + 64.0).clamp(224.0, 416.0);
-                return CompactSlot {
+                found.push((order_index, CompactSlot {
+                    kind: ActivityKind::Media,
                     slot: "media".into(),
                     width,
                     tab: "media".into(),
                     badge_text,
                     is_alert: false,
-                };
+                }));
             }
             "timer" if st.timer_running => {
                 let mins = st.timer_remaining_sec / 60;
                 let secs = st.timer_remaining_sec % 60;
-                return CompactSlot {
+                found.push((order_index, CompactSlot {
+                    kind: ActivityKind::Timer,
                     slot: "timer".into(),
                     width: 174.0,
                     tab: "focus".into(),
                     badge_text: format!("{mins:02}:{secs:02}"),
                     is_alert: false,
-                };
+                }));
             }
             "aiQuota" => {
                 let text = if !st.ai_compact_text.is_empty() {
@@ -160,17 +195,19 @@ pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> Comp
                 } else {
                     "AI 监控".into()
                 };
-                return CompactSlot {
+                found.push((order_index, CompactSlot {
+                    kind: ActivityKind::AiQuota,
                     slot: "aiQuota".into(),
                     width: if st.ai_has_data { 196.0 } else { 162.0 },
                     tab: "ai".into(),
                     badge_text: text,
                     is_alert: st.ai_is_low,
-                };
+                }));
             }
             "notif" => {
                 if st.cam_in_use || st.mic_in_use {
-                    return CompactSlot {
+                    found.push((order_index, CompactSlot {
+                        kind: ActivityKind::Privacy,
                         slot: "privacy".into(),
                         width: 174.0,
                         tab: "notif".into(),
@@ -180,71 +217,98 @@ pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> Comp
                             "麦克风使用中".into()
                         },
                         is_alert: true,
-                    };
+                    }));
                 }
                 if cfg.notif_badge && !st.dnd && st.notif_unread > 0 {
-                    return CompactSlot {
+                    found.push((order_index, CompactSlot {
+                        kind: ActivityKind::Notification,
                         slot: "notif".into(),
                         width: 168.0,
                         tab: "notif".into(),
                         badge_text: format!("{} 条通知", st.notif_unread),
                         is_alert: false,
-                    };
+                    }));
                 }
             }
             "shelf" if !st.shelf_files.is_empty() => {
-                return CompactSlot {
+                found.push((order_index, CompactSlot {
+                    kind: ActivityKind::Shelf,
                     slot: "shelf".into(),
                     width: 174.0,
                     tab: "shelf".into(),
                     badge_text: format!("{} 个文件", st.shelf_files.len()),
                     is_alert: false,
-                };
+                }));
             }
             "note" => {
                 let first = st.note.lines().next().unwrap_or("").trim();
                 if !first.is_empty() {
                     let short: String = first.chars().take(16).collect();
-                    return CompactSlot {
+                    found.push((order_index, CompactSlot {
+                        kind: ActivityKind::Note,
                         slot: "note".into(),
                         width: 190.0,
                         tab: "focus".into(),
                         badge_text: short,
                         is_alert: false,
-                    };
+                    }));
                 }
             }
             "quick" => {
                 if st.keep_awake {
-                    return CompactSlot {
+                    found.push((order_index, CompactSlot {
+                        kind: ActivityKind::KeepAwake,
                         slot: "keepAwake".into(),
                         width: 162.0,
                         tab: "quick".into(),
                         badge_text: "常亮中".into(),
                         is_alert: false,
-                    };
+                    }));
                 }
                 if st.net_rx_bps >= 262_144 {
-                    return CompactSlot {
+                    found.push((order_index, CompactSlot {
+                        kind: ActivityKind::Net,
                         slot: "net".into(),
                         width: 166.0,
                         tab: "quick".into(),
                         badge_text: format!("↓{}", format_net_speed_short(st.net_rx_bps)),
                         is_alert: false,
-                    };
+                    }));
                 }
             }
             _ => {}
         }
     }
 
-    CompactSlot {
+    found.sort_by(|(order_a, slot_a), (order_b, slot_b)| {
+        let priority_a = if slot_a.kind == ActivityKind::AiQuota && slot_a.is_alert {
+            70
+        } else {
+            slot_a.kind.priority()
+        };
+        let priority_b = if slot_b.kind == ActivityKind::AiQuota && slot_b.is_alert {
+            70
+        } else {
+            slot_b.kind.priority()
+        };
+        priority_b.cmp(&priority_a).then_with(|| order_a.cmp(order_b))
+    });
+    let mut seen = std::collections::HashSet::new();
+    found
+        .into_iter()
+        .filter_map(|(_, slot)| seen.insert(slot.kind).then_some(slot))
+        .collect()
+}
+
+pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> CompactSlot {
+    resolve_activities(cfg, st).into_iter().next().unwrap_or(CompactSlot {
+        kind: ActivityKind::Call,
         slot: "idle".into(),
         width: 136.0,
         tab: String::new(),
         badge_text: String::new(),
         is_alert: false,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -252,7 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_media_before_timer_by_order() {
+    fn timer_has_priority_over_media_and_media_remains_secondary() {
         let cfg = IslandConfig::default();
         let mut st = IslandRuntimeState::default();
         st.media.active = true;
@@ -260,8 +324,13 @@ mod tests {
         st.timer_running = true;
         st.timer_remaining_sec = 900;
         let slot = resolve_compact_slot(&cfg, &st);
-        assert_eq!(slot.slot, "media");
-        assert!(slot.width >= 224.0 && slot.width <= 416.0);
+        assert_eq!(slot.slot, "timer");
+        assert_eq!(slot.width, 174.0);
+        let activities = resolve_activities(&cfg, &st);
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].kind, ActivityKind::Timer);
+        assert_eq!(activities[1].kind, ActivityKind::Media);
+        assert!((224.0..=416.0).contains(&activities[1].width));
     }
 
     #[test]
@@ -272,5 +341,41 @@ mod tests {
         let slot = resolve_compact_slot(&cfg, &st);
         assert_eq!(slot.slot, "privacy");
         assert!(slot.is_alert);
+    }
+
+    #[test]
+    fn privacy_and_notification_can_coexist() {
+        let cfg = IslandConfig::default();
+        let mut st = IslandRuntimeState::default();
+        st.mic_in_use = true;
+        st.notif_unread = 3;
+
+        let activities = resolve_activities(&cfg, &st);
+        assert_eq!(activities.len(), 2);
+        assert_eq!(activities[0].kind, ActivityKind::Privacy);
+        assert_eq!(activities[1].kind, ActivityKind::Notification);
+    }
+
+    #[test]
+    fn duplicate_order_entries_do_not_duplicate_activities() {
+        let mut cfg = IslandConfig::default();
+        cfg.order = vec!["timer".into(), "timer".into()];
+        let mut st = IslandRuntimeState::default();
+        st.timer_running = true;
+
+        let activities = resolve_activities(&cfg, &st);
+        assert_eq!(activities.len(), 1);
+        assert_eq!(activities[0].kind, ActivityKind::Timer);
+    }
+
+    #[test]
+    fn no_active_activities_resolves_to_idle() {
+        let mut cfg = IslandConfig::default();
+        cfg.modules.ai_quota.enabled = false;
+        let st = IslandRuntimeState::default();
+
+        assert!(resolve_activities(&cfg, &st).is_empty());
+        let slot = resolve_compact_slot(&cfg, &st);
+        assert_eq!(slot.slot, "idle");
     }
 }
