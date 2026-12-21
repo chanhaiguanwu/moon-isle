@@ -262,7 +262,11 @@ impl GpuDevice {
         if let Some(hit) = self.icon_bitmaps.lock().get(key) {
             return Some(hit.clone());
         }
-        if width == 0 || height == 0 || pixels.len() < (width * height * 4) as usize {
+        let pitch = width.checked_mul(4)?;
+        let needed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if width == 0 || height == 0 || pixels.len() < needed {
             return None;
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -279,7 +283,7 @@ impl GpuDevice {
         unsafe {
             let bmp = self
                 .shared_upload_ctx
-                .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), width * 4, &props)
+                .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), pitch, &props)
                 .ok()?;
             let mut cache = self.icon_bitmaps.lock();
             if cache.len() >= 256 {
