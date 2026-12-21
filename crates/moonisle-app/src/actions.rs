@@ -9,6 +9,13 @@ pub enum AppAction {
     IslandShelfRemove(usize),
     IslandShelfClear,
     IslandShelfDragOut(String),
+    IslandLanAccept(u64),
+    IslandLanReject(u64),
+    IslandLanSendMenu(String),
+    IslandLanSendClose,
+    IslandLanSend { path: String, addr: std::net::SocketAddr },
+    IslandOpenFolder(String),
+    IslandLanDismiss,
 
     // Media & Audio
     MediaControl(&'static str),

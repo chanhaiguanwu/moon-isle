@@ -5,6 +5,7 @@ use crate::state::IslandRuntimeState;
 pub enum ActivityKind {
     Idle,
     Call,
+    LanTransfer,
     Timer,
     Privacy,
     Media,
@@ -20,7 +21,7 @@ impl ActivityKind {
     pub fn priority(self) -> u8 {
         match self {
             Self::Idle => 0,
-            Self::Call => 100,
+            Self::Call | Self::LanTransfer => 100,
             Self::Timer => 90,
             Self::Privacy => 85,
             Self::Media => 60,

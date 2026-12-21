@@ -16,6 +16,7 @@ use moonisle_win32::drag_drop::start_file_drag_out;
 use moonisle_win32::osd_suppress::suppress_win10_native_osd;
 use moonisle_win32::traybridge::OwnTrayIcon;
 use moonisle_win32::keyhook::{configure_hook_flags, spawn_keyboard_hook_thread, HotkeyEvent};
+use moonisle_win32::lan_share::{self, LanCommand, LanEvent};
 use moonisle_win32::util::{set_os_dark_mode, shell_open, to_wide};
 use moonisle_win32::windows::{
     get_cursor_pos, get_primary_monitor_rects, is_any_mouse_button_down, power_action,
@@ -164,6 +165,7 @@ fn main() -> Result<()> {
         WM_APP_WAKE,
         cfg_store.data.clone(),
     );
+    let lan = lan_share::start(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "MoonIsle".into()));
 
     let mut snap = AppSnapshot::default();
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
@@ -294,6 +296,50 @@ fn main() -> Result<()> {
             }
         }
 
+        while let Ok(ev) = lan.events.try_recv() {
+            match ev {
+                LanEvent::PeerList(peers) => {
+                    island.lan_peers = peers;
+                    if island.lan_send_path.is_some() {
+                        island.dirty = true;
+                    }
+                }
+                LanEvent::IncomingOffer { id, sender, file_name, file_size } => {
+                    island.close_launchpad();
+                    island.lan_offer = Some(views::island::LanIncomingOffer { id, sender, file_name, file_size });
+                    island.lan_send_path = None;
+                    island.lan_failed_until = None;
+                    island.expanded = false;
+                    island.dirty = true;
+                }
+                LanEvent::Progress { id, transferred, total } => {
+                    island.lan_progress = Some((transferred, total, id));
+                    island.lan_completed = None;
+                    island.lan_failed_until = None;
+                    island.dirty = true;
+                }
+                LanEvent::Completed { path, .. } => {
+                    island.lan_progress = None;
+                    island.lan_offer = None;
+                    island.lan_failed_until = None;
+                    island.lan_completed = Some((path, Instant::now() + Duration::from_secs(6)));
+                    island.dirty = true;
+                }
+                LanEvent::Rejected { id } => {
+                    if island.lan_offer.as_ref().is_some_and(|o| o.id == id) {
+                        island.lan_offer = None;
+                        island.dirty = true;
+                    }
+                }
+                LanEvent::Failed { .. } => {
+                    island.lan_progress = None;
+                    island.lan_offer = None;
+                    island.lan_failed_until = Some(Instant::now() + Duration::from_secs(4));
+                    island.dirty = true;
+                }
+            }
+        }
+
         // Global cursor hit-test for click-through outside pill + click-outside auto-collapse
         let (gx_phys, gy_phys) = get_cursor_pos();
         let scale = island.win.dpi_scale.max(0.5);
@@ -416,6 +462,41 @@ fn main() -> Result<()> {
                 }
                 AppAction::IslandShelfDragOut(p) => {
                     start_file_drag_out(vec![p]);
+                }
+                AppAction::IslandLanAccept(id) => {
+                    let _ = lan.commands.send(LanCommand::AcceptOffer(id));
+                    island.lan_progress = Some((0, island.lan_offer.as_ref().map_or(0, |o| o.file_size), id));
+                    island.lan_offer = None;
+                    island.dirty = true;
+                }
+                AppAction::IslandLanReject(id) => {
+                    let _ = lan.commands.send(LanCommand::RejectOffer(id));
+                    island.lan_offer = None;
+                    island.dirty = true;
+                }
+                AppAction::IslandLanSendMenu(path) => {
+                    island.lan_send_path = Some(path);
+                    island.dirty = true;
+                }
+                AppAction::IslandLanSendClose => {
+                    island.lan_send_path = None;
+                    island.dirty = true;
+                }
+                AppAction::IslandLanSend { path, addr } => {
+                    let _ = lan.commands.send(LanCommand::SendFile { addr, path: PathBuf::from(path) });
+                    island.lan_send_path = None;
+                    island.lan_progress = Some((0, 0, 0));
+                    island.dirty = true;
+                }
+                AppAction::IslandOpenFolder(path) => {
+                    let _ = shell_open(&path, "");
+                    island.lan_completed = None;
+                    island.dirty = true;
+                }
+                AppAction::IslandLanDismiss => {
+                    island.lan_completed = None;
+                    island.lan_failed_until = None;
+                    island.dirty = true;
                 }
                 AppAction::MediaControl(c) => bg.send(WorkerCommand::MediaCmd(c)),
                 AppAction::LyricOffsetNudge(d) => bg.send(WorkerCommand::NudgeLyricOffset(d)),
