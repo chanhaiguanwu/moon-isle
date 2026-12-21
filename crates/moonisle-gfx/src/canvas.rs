@@ -5,11 +5,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
+    ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1PathGeometry, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL, D2D1_BEZIER_SEGMENT,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE,
-    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS;
@@ -117,28 +118,139 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
+    /// Apple-style continuous corner (G2): each corner is two cubic-Bezier
+    /// transition shoulders plus a circular arc, instead of a plain quarter
+    /// circle whose curvature jumps 0 -> 1/r at the tangent point.
+    /// `smoothing` 0.6 matches Figma's corner-smoothing equivalent of the iOS
+    /// shape: the transition starts ~1.53*radius from the corner (plain
+    /// rounded rect: 1.0*radius), shoulders turn 27deg each, and the middle
+    /// arc radius is 0.87*radius so peak curvature is ~1.15/radius.
+    /// Shoulder control lengths (a=0.70r, b=0.21r at smoothing 0.6) were fit
+    /// numerically so curvature is ~0 at the straight edge and matches the
+    /// arc curvature at the join. When the edge budget is too short (capsule
+    /// ends, small chips) smoothing is reduced so corners never overlap.
+    pub const CORNER_SMOOTHING: f32 = 0.6;
+
+    pub fn continuous_rounded_rect_geometry(
+        &self,
+        rect: RectF,
+        radius: f32,
+        smoothing: f32,
+    ) -> Option<ID2D1PathGeometry> {
+        let r = radius.min(rect.w * 0.5).min(rect.h * 0.5).max(0.0);
+        if r <= 0.01 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return None;
+        }
+        // Edge budget: transition may use at most half the shorter side.
+        let budget = (rect.w.min(rect.h) * 0.5) / r;
+        let s = smoothing
+            .clamp(0.0, 1.0)
+            .min(((budget - 1.0) / 0.88).max(0.0));
+        let p = (1.0 + 0.88 * s) * r; // transition start distance from corner
+        let arc_r = r / (1.0 + 0.25 * s);
+        let theta = (45.0 * s).to_radians(); // shoulder turn angle
+        let a = 1.17 * s * r; // first control length along the edge
+        let b = 0.35 * s * r; // second control length along arc tangent
+
+        // Corner-local frame: corner at origin, incoming edge along -x at
+        // y=0 heading +x, outgoing edge along +y at x=0 heading +y.
+        // Returns (start, c1, c2, arc_join) then arc to the mirrored join,
+        // then the mirrored shoulder to the end point.
+        let phi = -std::f32::consts::FRAC_PI_2 + theta;
+        let join = (-arc_r + arc_r * phi.cos(), arc_r + arc_r * phi.sin());
+        let tang = (-phi.sin(), phi.cos());
+        let start = (-p, 0.0);
+        let c1 = (start.0 + a, 0.0);
+        let c2 = (join.0 - b * tang.0, join.1 - b * tang.1);
+        let join2 = (-join.1, -join.0); // mirror across diagonal
+        let tang2 = (tang.1, tang.0);
+        let end = (0.0, p);
+        let c3 = (join2.0 + b * tang2.0, join2.1 + b * tang2.1);
+        let c4 = (0.0, end.1 - a);
+
+        // Map corner-local (u,v) to each rect corner (clockwise from top-left
+        // edge start). Transforms: (x0 + sx*u', y0 + sy*v') with axis swaps.
+        let (l, t, rr, bb) = (rect.x, rect.y, rect.right(), rect.bottom());
+        // Each entry: closure-like (origin, u_axis, v_axis)
+        let corners: [((f32, f32), (f32, f32), (f32, f32)); 4] = [
+            ((rr, t), (1.0, 0.0), (0.0, 1.0)),   // top-right
+            ((rr, bb), (0.0, 1.0), (-1.0, 0.0)), // bottom-right
+            ((l, bb), (-1.0, 0.0), (0.0, -1.0)), // bottom-left
+            ((l, t), (0.0, -1.0), (1.0, 0.0)),   // top-left
+        ];
+        let map = |ci: usize, pt: (f32, f32)| -> Vector2 {
+            let (o, ua, va) = corners[ci];
+            Vector2 {
+                X: o.0 + ua.0 * pt.0 + va.0 * pt.1,
+                Y: o.1 + ua.1 * pt.0 + va.1 * pt.1,
+            }
+        };
+
+        unsafe {
+            let geo = self.gpu.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = geo.Open().ok()?;
+            sink.BeginFigure(map(3, end), D2D1_FIGURE_BEGIN_FILLED);
+            for ci in 0..4 {
+                sink.AddLine(map(ci, start));
+                if s > 0.01 {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: map(ci, c1),
+                        point2: map(ci, c2),
+                        point3: map(ci, join),
+                    });
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: map(ci, join2),
+                        size: D2D_SIZE_F {
+                            width: arc_r,
+                            height: arc_r,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: map(ci, c3),
+                        point2: map(ci, c4),
+                        point3: map(ci, end),
+                    });
+                } else {
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: map(ci, end),
+                        size: D2D_SIZE_F {
+                            width: r,
+                            height: r,
+                        },
+                        rotationAngle: 0.0,
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            Some(geo)
+        }
+    }
+
     pub fn fill_rounded_rect(&self, rect: RectF, radius: f32, color: Color) {
         self.set_solid(color);
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.ctx.FillRoundedRectangle(&rr, self.solid_brush);
+            match self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING) {
+                Some(geo) => self.ctx.FillGeometry(&geo, self.solid_brush, None),
+                None => self.ctx.FillRectangle(&rect.to_d2d(), self.solid_brush),
+            }
         }
     }
 
     pub fn stroke_rounded_rect(&self, rect: RectF, radius: f32, color: Color, stroke_w: f32) {
         self.set_solid(color);
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            self.ctx
-                .DrawRoundedRectangle(&rr, self.solid_brush, stroke_w, None);
+            match self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING) {
+                Some(geo) => self.ctx.DrawGeometry(&geo, self.solid_brush, stroke_w, None),
+                None => self
+                    .ctx
+                    .DrawRectangle(&rect.to_d2d(), self.solid_brush, stroke_w, None),
+            }
         }
     }
 
@@ -177,12 +289,11 @@ impl<'a> GlassCanvas<'a> {
                 },
             };
             if let Ok(brush) = self.ctx.CreateLinearGradientBrush(&props, None, &coll) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect.to_d2d(),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.ctx.FillRoundedRectangle(&rr, &brush);
+                match self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING)
+                {
+                    Some(geo) => self.ctx.FillGeometry(&geo, &brush, None),
+                    None => self.ctx.FillRectangle(&rect.to_d2d(), &brush),
+                }
             }
         }
     }
@@ -222,12 +333,11 @@ impl<'a> GlassCanvas<'a> {
                 },
             };
             if let Ok(brush) = self.ctx.CreateLinearGradientBrush(&props, None, &coll) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect.to_d2d(),
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                self.ctx.FillRoundedRectangle(&rr, &brush);
+                match self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING)
+                {
+                    Some(geo) => self.ctx.FillGeometry(&geo, &brush, None),
+                    None => self.ctx.FillRectangle(&rect.to_d2d(), &brush),
+                }
             }
         }
     }
@@ -235,12 +345,9 @@ impl<'a> GlassCanvas<'a> {
     /// Draws a bitmap center-cropped to fill `rect` with crisp Direct2D rounded-corner clipping.
     pub fn fill_rounded_bitmap_cover(&self, rect: RectF, radius: f32, bmp: &ID2D1Bitmap1) {
         unsafe {
-            let rr = D2D1_ROUNDED_RECT {
-                rect: rect.to_d2d(),
-                radiusX: radius,
-                radiusY: radius,
-            };
-            let Ok(geo) = self.gpu.d2d_factory.CreateRoundedRectangleGeometry(&rr) else {
+            let Some(geo) =
+                self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING)
+            else {
                 return;
             };
             let params = D2D1_LAYER_PARAMETERS1 {

@@ -3,12 +3,13 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
@@ -292,6 +293,72 @@ impl GpuDevice {
 
     pub fn get_cached_bitmap(&self, key: &str) -> Option<ID2D1Bitmap1> {
         self.icon_bitmaps.lock().get(key).cloned()
+    }
+
+    /// Pre-scaled cover cache: renders `src` once into a `px`x`px` target
+    /// bitmap (high-quality cubic) and caches it under `key`, so per-frame
+    /// draws during the expand/collapse morph blit a near-final-size bitmap
+    /// instead of re-resampling the full 160px cover every frame.
+    /// Callers key by cover URL + size tier, so a track change naturally
+    /// misses; stale tiers of other covers are evicted here.
+    pub fn get_or_create_prescaled(
+        &self,
+        key: &str,
+        src: &ID2D1Bitmap1,
+        px: u32,
+    ) -> Option<ID2D1Bitmap1> {
+        if let Some(hit) = self.icon_bitmaps.lock().get(key) {
+            return Some(hit.clone());
+        }
+        if px == 0 {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        unsafe {
+            let target = self
+                .shared_upload_ctx
+                .CreateBitmap(D2D_SIZE_U { width: px, height: px }, None, 0, &props)
+                .ok()?;
+            self.shared_upload_ctx.SetTarget(&target);
+            self.shared_upload_ctx.BeginDraw();
+            let dst = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: px as f32,
+                bottom: px as f32,
+            };
+            self.shared_upload_ctx.DrawBitmap(
+                src,
+                Some(&dst),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+            let ok = self.shared_upload_ctx.EndDraw(None, None).is_ok();
+            self.shared_upload_ctx.SetTarget(None);
+            if !ok {
+                return None;
+            }
+            let mut cache = self.icon_bitmaps.lock();
+            // Keep only this cover's tiers: drop prescaled art of other tracks.
+            let stem = key.rsplit_once(':').map(|(s, _)| s).unwrap_or(key);
+            cache.retain(|k, _| {
+                !k.starts_with("cover:art:")
+                    || k.rsplit_once(':').map(|(s, _)| s) == Some(stem)
+            });
+            cache.insert(key.to_string(), target.clone());
+            Some(target)
+        }
     }
 
     pub fn clear_bitmap_cache(&self) {
