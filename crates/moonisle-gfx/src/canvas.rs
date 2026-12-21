@@ -790,10 +790,25 @@ impl<'a> GlassCanvas<'a> {
         let p = |x: f32, y: f32| (cx + x * scale, cy + y * scale);
         let sw = 1.5 * scale;
         let muted = color.with_alpha(color.a * 0.28);
+        let round_style = unsafe {
+            let style_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                ..Default::default()
+            };
+            ID2D1Factory::CreateStrokeStyle(&self.gpu.d2d_factory, &style_props, None).ok()
+        };
         let line = |this: &Self, a: (f32, f32), b: (f32, f32), c: Color| {
-            this.draw_line(a.0, a.1, b.0, b.1, c, sw);
-            this.fill_circle(a.0, a.1, sw * 0.5, c);
-            this.fill_circle(b.0, b.1, sw * 0.5, c);
+            this.set_solid(c);
+            unsafe {
+                this.ctx.DrawLine(
+                    Vector2 { X: a.0, Y: a.1 },
+                    Vector2 { X: b.0, Y: b.1 },
+                    this.solid_brush,
+                    sw,
+                    round_style.as_ref(),
+                );
+            }
         };
         let outline_circle = |this: &Self, x: f32, y: f32, rad: f32, c: Color| {
             this.stroke_circle(cx + x * scale, cy + y * scale, rad * scale, c, sw)
@@ -963,11 +978,52 @@ impl<'a> GlassCanvas<'a> {
                 self.fill_triangle(p(1.0, -1.0), p(6.0, -1.0), p(-2.0, 10.0), color);
             }
             "wifi" => {
-                outline_circle(self, 0.0, 7.0, 1.5, color);
-                for (a, b) in [(3.0, 5.0), (6.0, 8.0), (9.0, 11.0)] {
-                    line(self, p(-a, 7.0 - b), p(0.0, 7.0 - b * 0.55), color);
-                    line(self, p(0.0, 7.0 - b * 0.55), p(a, 7.0 - b), color);
+                fill_circle(self, 0.0, 6.8, 1.5, color);
+                // True concentric circular arcs instead of pointed V-segments.
+                let origin = p(0.0, 6.8);
+                let half_span = 42.0_f32.to_radians();
+                let a0 = -std::f32::consts::FRAC_PI_2 - half_span;
+                let a1 = -std::f32::consts::FRAC_PI_2 + half_span;
+                for rad_units in [5.0_f32, 8.8, 12.6] {
+                    let rad = rad_units * scale;
+                    let sx = origin.0 + rad * a0.cos();
+                    let sy = origin.1 + rad * a0.sin();
+                    let ex = origin.0 + rad * a1.cos();
+                    let ey = origin.1 + rad * a1.sin();
+                    unsafe {
+                        if let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() {
+                            if let Ok(sink) = geo.Open() {
+                                sink.BeginFigure(Vector2 { X: sx, Y: sy }, D2D1_FIGURE_BEGIN_HOLLOW);
+                                sink.AddArc(&D2D1_ARC_SEGMENT {
+                                    point: Vector2 { X: ex, Y: ey },
+                                    size: D2D_SIZE_F { width: rad, height: rad },
+                                    rotationAngle: 0.0,
+                                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                    arcSize: D2D1_ARC_SIZE_SMALL,
+                                });
+                                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                                if sink.Close().is_ok() {
+                                    self.set_solid(color);
+                                    self.ctx.DrawGeometry(&geo, self.solid_brush, sw, round_style.as_ref());
+                                }
+                            }
+                        }
+                    }
                 }
+            }
+            "arrow-down" => {
+                line(self, p(0.0, -7.5), p(0.0, 7.0), color);
+                line(self, p(-5.5, 1.8), p(0.0, 7.5), color);
+                line(self, p(5.5, 1.8), p(0.0, 7.5), color);
+            }
+            "battery-low" => {
+                let body = RectF::new(cx - 10.0 * scale, cy - 5.5 * scale, 17.5 * scale, 11.0 * scale);
+                if weight == PhosphorWeight::Duotone {
+                    self.fill_rounded_rect(body.inset(1.8 * scale, 1.8 * scale), 1.4 * scale, muted);
+                }
+                self.stroke_rounded_rect(body, 2.6 * scale, color, sw);
+                self.fill_rounded_rect(RectF::new(cx - 7.5 * scale, cy - 3.0 * scale, 3.2 * scale, 6.0 * scale), 1.0 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx + 8.5 * scale, cy - 2.6 * scale, 2.2 * scale, 5.2 * scale), 1.0 * scale, color);
             }
             "gear" => {
                 outline_circle(self, 0.0, 0.0, 7.0, color);

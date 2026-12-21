@@ -769,9 +769,21 @@ impl DynamicIslandView {
         let py = 2.0;
         let pill = RectF::new(px, py, pw, ph);
         self.pill_rect = pill;
-        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(34.0, 44.0);
+        let is_expanded = self.expanded
+            && self.osd_banner.is_none()
+            && self.lan_offer.is_none()
+            && self.lan_progress.is_none()
+            && self.lan_completed.is_none()
+            && self.lan_failed_until.is_none()
+            && ph > 90.0;
+        let bubble_d = ((self.screen_w as f32 / self.win.dpi_scale.max(0.5)) * 0.02).clamp(32.0, 38.0);
         let bubble_x = pill.right() + 8.0 - bubble_d * (1.0 - self.bubble_spring.value.clamp(0.0, 1.0));
-        let bubble = RectF::new(bubble_x, pill.y, bubble_d, bubble_d);
+        let bubble_y = if is_expanded {
+            pill.y + 8.0
+        } else {
+            (pill.cy() - bubble_d * 0.5).max(1.0)
+        };
+        let bubble = RectF::new(bubble_x, bubble_y, bubble_d, bubble_d);
         self.bubble_rect = if secondary.is_some() && self.osd_banner.is_none() { bubble } else { RectF::new(0.0, 0.0, 0.0, 0.0) };
         let lan_banner_active = self.lan_offer.is_some()
             || self.lan_progress.is_some()
@@ -779,13 +791,16 @@ impl DynamicIslandView {
             || self.lan_failed_until.is_some();
         let compact_timer = !self.expanded && self.osd_banner.is_none() && !lan_banner_active && slot.slot == "timer";
         let sat_x = if secondary.is_some() && self.osd_banner.is_none() { bubble.right() + 7.0 } else { pill.right() + 8.0 };
+        let sat_y = if is_expanded {
+            pill.y + 10.0
+        } else {
+            (pill.cy() - 14.0).max(1.0)
+        };
         self.satellite_rect = if self.osd_banner.is_some() || compact_timer || self.launchpad_open || lan_banner_active {
             RectF::new(0.0, 0.0, 0.0, 0.0)
         } else {
-            RectF::new(sat_x, pill.y + 1.0, 28.0, 28.0)
+            RectF::new(sat_x, sat_y, 28.0, 28.0)
         };
-
-        let is_expanded = self.expanded && self.osd_banner.is_none() && !lan_banner_active && ph > 90.0;
         let osd_opt = self.osd_banner.clone();
         let timer_running = self.timer_running;
         let timer_remaining_sec = self.timer_remaining_sec;
@@ -896,7 +911,11 @@ impl DynamicIslandView {
                 let search = RectF::new(pill.x + 22.0, pill.y + 16.0, pill.w - 44.0, 42.0);
                 c.fill_rounded_rect(search, 16.0, Color::rgba(1.0, 1.0, 1.0, 0.075));
                 c.draw_phosphor_icon("magnifying-glass", RectF::new(search.x + 9.0, search.cy() - 12.0, 24.0, 24.0), slate_sub, PhosphorWeight::Regular);
-                c.draw_text(&launchpad_query, RectF::new(search.x + 42.0, search.y, search.w - 90.0, search.h), 16.0, TextWeight::Normal, moon_lit, TextAlign::Left);
+                if launchpad_query.is_empty() {
+                    c.draw_text("搜索应用、最近文件或输入算式…", RectF::new(search.x + 42.0, search.y, search.w - 60.0, search.h), 14.5, TextWeight::Normal, slate_dim.with_alpha(0.65), TextAlign::Left);
+                } else {
+                    c.draw_text(&launchpad_query, RectF::new(search.x + 42.0, search.y, search.w - 90.0, search.h), 16.0, TextWeight::Normal, moon_lit, TextAlign::Left);
+                }
                 if let Some(value) = calc_result { c.draw_text(&format!("= {}", value), RectF::new(search.right() - 100.0, search.y, 86.0, search.h), 14.0, TextWeight::SemiBold, theme.accent, TextAlign::Right); }
                 for (i, (name, _path, pinned, bmp)) in lp_items.iter().enumerate() {
                     let col = i % 8; let row = i / 8;
@@ -1007,14 +1026,15 @@ impl DynamicIslandView {
 
             if let Some(offer) = self.lan_offer.as_ref() {
                 c.fill_rounded_rect(pill, 28.0, Color::rgb_u8(18, 22, 31, 0.98));
+                c.stroke_rounded_rect(pill.inset(0.5, 0.5), 28.0, Color::rgba(1.0, 1.0, 1.0, 0.12), 1.0);
                 c.fill_circle(pill.x + 46.0, pill.y + 48.0, 23.0, Color::rgb_u8(38, 105, 190, 1.0));
-                c.draw_text("↓", RectF::new(pill.x + 29.0, pill.y + 25.0, 34.0, 46.0), 30.0, TextWeight::Bold, white, TextAlign::Center);
+                c.draw_phosphor_icon("arrow-down", RectF::new(pill.x + 31.0, pill.y + 33.0, 30.0, 30.0), white, PhosphorWeight::Regular);
                 c.draw_text(&format!("{} 想发送文件", offer.sender), RectF::new(pill.x + 84.0, pill.y + 22.0, pill.w - 112.0, 26.0), 16.0, TextWeight::SemiBold, white, TextAlign::Left);
                 c.draw_text(&format!("{} · {}", offer.file_name, format_bytes(offer.file_size)), RectF::new(pill.x + 84.0, pill.y + 53.0, pill.w - 112.0, 44.0), 13.0, TextWeight::Normal, muted, TextAlign::Left);
                 let reject = RectF::new(pill.x + 84.0, pill.bottom() - 52.0, 112.0, 34.0);
                 let accept = RectF::new(reject.right() + 10.0, reject.y, 126.0, 34.0);
-                draw_pill_button(c, reject, "拒绝", false, false, &Theme::DARK);
-                draw_pill_button(c, accept, "接受", true, false, &Theme::DARK);
+                draw_pill_button(c, reject, "拒绝", false, hover_pos.is_some_and(|(hx, hy)| reject.contains(hx, hy)), &Theme::DARK);
+                draw_pill_button(c, accept, "接受", true, hover_pos.is_some_and(|(hx, hy)| accept.contains(hx, hy)), &Theme::DARK);
                 hits.push(Hit { rect: reject, action: AppAction::IslandLanReject(offer.id) });
                 hits.push(Hit { rect: accept, action: AppAction::IslandLanAccept(offer.id) });
                 return;
@@ -1024,7 +1044,7 @@ impl DynamicIslandView {
                 if let Some((done, total, _)) = self.lan_progress {
                     c.fill_rounded_rect(pill, pill.h * 0.5, Color::rgb_u8(10, 12, 17, 1.0));
                     c.fill_circle(pill.x + 23.0, pill.cy(), 11.0, Color::rgb_u8(45, 145, 255, 1.0));
-                    c.draw_text("↓", RectF::new(pill.x + 14.0, pill.y + 4.0, 18.0, 25.0), 15.0, TextWeight::Bold, white, TextAlign::Center);
+                    c.draw_phosphor_icon("arrow-down", RectF::new(pill.x + 15.0, pill.cy() - 8.0, 16.0, 16.0), white, PhosphorWeight::Regular);
                     let pct = if total == 0 { 0 } else { (done.saturating_mul(100) / total).min(100) };
                     c.draw_text(&format!("{pct}%"), RectF::new(pill.x + 48.0, pill.y, 72.0, pill.h), 17.0, TextWeight::SemiBold, white, TextAlign::Left);
                     c.draw_arc_ring(pill.right() - 23.0, pill.cy(), 11.0, 2.5, pct as f32 / 100.0, Color::rgba(1.0, 1.0, 1.0, 0.15), Color::rgb_u8(45, 145, 255, 1.0));
@@ -1034,8 +1054,9 @@ impl DynamicIslandView {
                         c.draw_text("已收到文件", RectF::new(pill.x + 16.0, pill.y, 118.0, pill.h), 13.5, TextWeight::SemiBold, white, TextAlign::Left);
                         let open = RectF::new(pill.right() - 140.0, pill.y + 6.0, 98.0, pill.h - 12.0);
                         let dismiss = RectF::new(pill.right() - 34.0, pill.cy() - 12.0, 24.0, 24.0);
-                        draw_pill_button(c, open, "打开文件夹", true, false, &Theme::DARK);
-                        c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, Color::rgb_u8(42, 44, 49, 1.0));
+                        draw_pill_button(c, open, "打开文件夹", true, hover_pos.is_some_and(|(hx, hy)| open.contains(hx, hy)), &Theme::DARK);
+                        let d_col = if hover_pos.is_some_and(|(hx, hy)| dismiss.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
+                        c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, d_col);
                         c.draw_phosphor_icon("x", dismiss.inset(4.0, 4.0), moon, PhosphorWeight::Regular);
                         hits.push(Hit { rect: open, action: AppAction::IslandOpenFolder(path.parent().unwrap_or(path).to_string_lossy().into_owned()) });
                         hits.push(Hit { rect: dismiss, action: AppAction::IslandLanDismiss });
@@ -1043,7 +1064,8 @@ impl DynamicIslandView {
                         c.draw_phosphor_icon("check", RectF::new(pill.x + 14.0, pill.cy() - 10.0, 20.0, 20.0), Color::rgb_u8(93, 230, 145, 1.0), PhosphorWeight::Regular);
                         c.draw_text("文件已发送", RectF::new(pill.x + 42.0, pill.y, pill.w - 84.0, pill.h), 13.5, TextWeight::SemiBold, white, TextAlign::Left);
                         let dismiss = RectF::new(pill.right() - 34.0, pill.cy() - 12.0, 24.0, 24.0);
-                        c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, Color::rgb_u8(42, 44, 49, 1.0));
+                        let d_col = if hover_pos.is_some_and(|(hx, hy)| dismiss.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
+                        c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, d_col);
                         c.draw_phosphor_icon("x", dismiss.inset(4.0, 4.0), moon, PhosphorWeight::Regular);
                         hits.push(Hit { rect: dismiss, action: AppAction::IslandLanDismiss });
                     }
@@ -1051,7 +1073,8 @@ impl DynamicIslandView {
                     c.fill_rounded_rect(pill, pill.h * 0.5, Color::rgb_u8(10, 12, 17, 1.0));
                     c.draw_text("传输失败", RectF::new(pill.x + 16.0, pill.y, pill.w - 58.0, pill.h), 13.0, TextWeight::Medium, theme.danger, TextAlign::Center);
                     let dismiss = RectF::new(pill.right() - 34.0, pill.cy() - 12.0, 24.0, 24.0);
-                    c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, Color::rgb_u8(42, 44, 49, 1.0));
+                    let d_col = if hover_pos.is_some_and(|(hx, hy)| dismiss.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
+                    c.fill_circle(dismiss.cx(), dismiss.cy(), 12.0, d_col);
                     c.draw_phosphor_icon("x", dismiss.inset(4.0, 4.0), moon, PhosphorWeight::Regular);
                     hits.push(Hit { rect: dismiss, action: AppAction::IslandLanDismiss });
                 } else if let Some(osd) = osd_opt {
@@ -1078,10 +1101,12 @@ impl DynamicIslandView {
                             green,
                             PhosphorWeight::Fill,
                         ),
-                        BannerKind::LowBattery => {
-                            c.stroke_rounded_rect(RectF::new(icon_cx - 10.0, icon_cy - 6.0, 18.0, 12.0), 3.0, red, 1.8);
-                            c.fill_rounded_rect(RectF::new(icon_cx + 8.0, icon_cy - 3.0, 3.0, 6.0), 1.0, red);
-                        }
+                        BannerKind::LowBattery => c.draw_phosphor_icon(
+                            "battery-low",
+                            RectF::new(icon_cx - 12.0, icon_cy - 12.0, 24.0, 24.0),
+                            red,
+                            PhosphorWeight::Duotone,
+                        ),
                         BannerKind::TimerDone => {
                             let elapsed = 3.0 - osd.expires_at.saturating_duration_since(Instant::now()).as_secs_f32();
                             c.fill_circle(icon_cx, icon_cy, 4.0, if (elapsed * 3.2).sin() > -0.1 { green } else { green.with_alpha(0.2) });
@@ -1089,10 +1114,31 @@ impl DynamicIslandView {
                     }
                     let pct_str = if matches!(osd.kind, BannerKind::Volume) && osd.muted { "静音".into() } else { format!("{}%", osd.pct) };
                     if matches!(osd.kind, BannerKind::Volume | BannerKind::Brightness) {
-                        let bar = RectF::new(pill.x + 52.0, pill.cy() - 2.0, pill.w - 112.0, 5.0);
-                        c.fill_rounded_rect(bar, 2.5, Color::rgba(1.0,1.0,1.0,0.18));
-                        c.fill_rounded_rect(RectF::new(bar.x, bar.y, bar.w * osd.pct as f32 / 100.0, bar.h), 2.5, if osd.muted { theme.danger } else { moon });
-                        c.draw_text(&pct_str, RectF::new(pill.right()-52.0, pill.y, 40.0, pill.h), 11.0, TextWeight::Bold, white, TextAlign::Right);
+                        // 16-segment macOS-style HUD bar with smooth fractional tip brightness.
+                        let seg_count = 16usize;
+                        let gap = 2.0;
+                        let total_w = (pill.w - 110.0).max(80.0);
+                        let seg_w = (total_w - gap * (seg_count as f32 - 1.0)) / seg_count as f32;
+                        let start_x = pill.x + 50.0;
+                        let seg_y = pill.cy() - 3.0;
+                        let lit = if osd.muted { 0.0 } else { (osd.pct as f32 / 100.0) * seg_count as f32 };
+                        let active_col = if osd.muted { theme.danger } else { moon };
+                        let off_col = Color::rgba(1.0, 1.0, 1.0, 0.16);
+                        for i in 0..seg_count {
+                            let seg_r = RectF::new(start_x + i as f32 * (seg_w + gap), seg_y, seg_w, 6.0);
+                            let fill = (lit - i as f32).clamp(0.0, 1.0);
+                            let col = if osd.muted {
+                                off_col
+                            } else if fill >= 0.99 {
+                                active_col
+                            } else if fill > 0.05 {
+                                active_col.with_alpha(0.16 + fill * 0.84)
+                            } else {
+                                off_col
+                            };
+                            c.fill_rounded_rect(seg_r, 1.6, col);
+                        }
+                        c.draw_text(&pct_str, RectF::new(pill.right() - 52.0, pill.y, 40.0, pill.h), 11.0, TextWeight::Bold, if osd.muted { theme.danger } else { white }, TextAlign::Right);
                     } else {
                         if osd.kind != BannerKind::TimerDone {
                             c.draw_text(&osd.label, RectF::new(pill.x + 43.0, pill.y, 96.0, pill.h), 12.0, TextWeight::SemiBold, white, TextAlign::Left);
@@ -1118,8 +1164,10 @@ impl DynamicIslandView {
                         c.fill_rounded_rect(RectF::new(track.x, track.y, track.w * remain.clamp(0.0,1.0), track.h), 1.0, green);
                         let pause = RectF::new(pill.right()-75.0, pill.cy()-13.0, 26.0, 26.0);
                         let close = RectF::new(pill.right()-42.0, pill.cy()-13.0, 26.0, 26.0);
-                        c.fill_circle(pause.cx(), pause.cy(), 13.0, Color::rgb_u8(42,44,49,1.0));
-                        c.fill_circle(close.cx(), close.cy(), 13.0, Color::rgb_u8(42,44,49,1.0));
+                        let p_col = if hover_pos.is_some_and(|(hx, hy)| pause.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
+                        let c_col = if hover_pos.is_some_and(|(hx, hy)| close.contains(hx, hy)) { Color::rgb_u8(64, 67, 75, 1.0) } else { Color::rgb_u8(42, 44, 49, 1.0) };
+                        c.fill_circle(pause.cx(), pause.cy(), 13.0, p_col);
+                        c.fill_circle(close.cx(), close.cy(), 13.0, c_col);
                         c.draw_phosphor_icon(if timer_running { "pause" } else { "play" }, pause.inset(5.0, 5.0), moon, PhosphorWeight::Fill);
                         c.draw_phosphor_icon("x", close.inset(5.0, 5.0), moon, PhosphorWeight::Regular);
                         hits.push(Hit { rect: pause, action: AppAction::IslandTimerToggle }); hits.push(Hit { rect: close, action: AppAction::IslandTimerCancel });
