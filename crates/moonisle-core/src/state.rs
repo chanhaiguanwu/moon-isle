@@ -37,7 +37,7 @@ pub enum DockEntryKind {
     Settings,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LyricWordSpan {
     pub text: String,
     pub start_sec: f64,
@@ -50,7 +50,9 @@ pub struct MediaState {
     pub playing: bool,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub app_name: String,
+    pub source_id: String,
     pub pos_sec: f64,
     pub dur_sec: f64,
     pub audio_only: bool,
@@ -64,6 +66,66 @@ pub struct MediaState {
     pub cover_url: String,
     pub cover_luma: f32,
     pub cover_accent: [u8; 3],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BtDeviceKind {
+    Headphones,
+    Earbuds,
+    Mouse,
+    Keyboard,
+    Gamepad,
+    Speaker,
+    Watch,
+    Phone,
+    #[default]
+    Other,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BluetoothDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub kind: BtDeviceKind,
+    pub battery: Option<u8>,
+    pub charging: Option<bool>,
+    pub connected: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeatherDayForecast {
+    pub label: String,
+    pub date: String,
+    pub wmo_code: u8,
+    pub high_c: f32,
+    pub low_c: f32,
+    pub rain_pct: u8,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WeatherSnapshot {
+    pub loaded: bool,
+    pub city: String,
+    pub temp_c: f32,
+    pub feels_like_c: f32,
+    pub humidity: u8,
+    pub wind_kmh: f32,
+    pub wmo_code: u8,
+    pub is_day: bool,
+    pub condition: String,
+    pub high_c: f32,
+    pub low_c: f32,
+    pub daily: Vec<WeatherDayForecast>,
+    pub updated_at_sec: i64,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputOsdKind {
+    CapsLock,
+    NumLock,
+    ImeSwitch,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,6 +240,8 @@ pub struct IslandRuntimeState {
     pub ai_compact_text: String,
     pub ai_has_data: bool,
     pub ai_is_low: bool,
+    pub bluetooth_devices: Vec<BluetoothDeviceInfo>,
+    pub weather: WeatherSnapshot,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -241,4 +305,6 @@ pub struct AppSnapshot {
     pub night_shift: bool,
     pub cam_in_use: bool,
     pub mic_in_use: bool,
+    pub bluetooth_devices: Vec<BluetoothDeviceInfo>,
+    pub weather: WeatherSnapshot,
 }

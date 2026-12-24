@@ -39,6 +39,14 @@ impl IconCache {
         }
     }
 
+    pub fn get_cached(&self, path: &str, size: i32) -> Option<Option<Arc<IconBitmap>>> {
+        if path.is_empty() {
+            return Some(None);
+        }
+        let key = format!("{}@{size}", path.to_ascii_lowercase());
+        self.entries.lock().get(&key).cloned()
+    }
+
     pub fn get_or_extract(&self, path: &str, size: i32) -> Option<Arc<IconBitmap>> {
         if path.is_empty() {
             return None;
@@ -702,5 +710,19 @@ fn premultiply_resize(
         width: out_size,
         height: out_size,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_cached_is_non_blocking_and_tracks_cache_state() {
+        let cache = IconCache::new(16);
+        let missing_path = r"C:\nonexistent_moonisle_icon_test.exe";
+        assert!(cache.get_cached(missing_path, 48).is_none());
+        let _ = cache.get_or_extract(missing_path, 48);
+        assert!(cache.get_cached(missing_path, 48).is_some());
     }
 }

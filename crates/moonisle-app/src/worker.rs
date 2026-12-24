@@ -1,15 +1,20 @@
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use moonisle_core::ai_quota::collect_local_ai_quota;
 use moonisle_core::config::MacDeskConfig;
-use moonisle_core::state::{AppSnapshot, MediaState};
+use moonisle_core::state::{
+    AppSnapshot, BluetoothDeviceInfo, InputOsdKind, MediaState, WeatherSnapshot,
+};
 use moonisle_win32::audio;
+use moonisle_win32::bluetooth;
 use moonisle_win32::brightness;
 use moonisle_win32::icons::IconBitmap;
+use moonisle_win32::input_state;
 use moonisle_win32::media;
 use moonisle_win32::net_stats::{check_privacy_in_use, StatsSampler};
 use moonisle_win32::notifications::read_windows_notifications;
 use moonisle_win32::osd_suppress::suppress_win10_native_osd;
 use moonisle_win32::util::is_os_dark_mode;
+use moonisle_win32::weather;
 use moonisle_win32::windows::{get_desktop_icons_visible, is_fullscreen_active};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -66,6 +71,7 @@ pub enum WorkerCommand {
     SuppressOsd(bool),
     DismissNotif(i64),
     ClearAllNotifs(i64),
+    RefreshWeather(String),
     UpdateConfig(Box<MacDeskConfig>),
 }
 
@@ -73,6 +79,14 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     Snapshot(Box<AppSnapshot>),
     MediaUpdate(MediaState),
+    BluetoothUpdate(Vec<BluetoothDeviceInfo>),
+    WeatherUpdate(WeatherSnapshot),
+    InputStatusOsd {
+        kind: InputOsdKind,
+        active: bool,
+        label: String,
+        badge: String,
+    },
     CoverReady {
         url: String,
         sharp: Arc<IconBitmap>,
@@ -104,6 +118,7 @@ impl BackgroundRuntime {
         let lyric_offset_ms = Arc::new(AtomicI32::new(0));
         let dismissed_notifs = Arc::new(Mutex::new(DismissedNotifs::load()));
         let cfg_shared = Arc::new(Mutex::new(initial_cfg));
+        let (weather_tx, weather_rx) = unbounded::<String>();
 
         let notify_ui = move || unsafe {
             if wake_hwnd != 0 {
@@ -179,6 +194,7 @@ impl BackgroundRuntime {
             let lyric_offset_c = lyric_offset_ms.clone();
             let dismissed_c = dismissed_notifs.clone();
             let cfg_c = cfg_shared.clone();
+            let weather_tx_c = weather_tx.clone();
             std::thread::Builder::new()
                 .name("moonisle-cmd".into())
                 .spawn(move || {
@@ -223,6 +239,9 @@ impl BackgroundRuntime {
                                     }
                                     d.dismissed_ids.clear();
                                     d.save();
+                                }
+                                WorkerCommand::RefreshWeather(city) => {
+                                    let _ = weather_tx_c.send(city);
                                 }
                                 WorkerCommand::UpdateConfig(new_cfg) => {
                                     *cfg_c.lock() = *new_cfg;
@@ -294,7 +313,7 @@ impl BackgroundRuntime {
                             || cur.lyric_words != last.lyric_words
                             || cur.cover_url != last.cover_url
                             || (cur.lyric_offset_sec - last.lyric_offset_sec).abs() > 0.01
-                            || (cur.playing && (cur.pos_sec - last.pos_sec).abs() >= 0.30);
+                            || (cur.pos_sec - last.pos_sec).abs() >= 0.25;
                         if changed {
                             last = cur.clone();
                             let _ = ev_tx_m.send(WorkerEvent::MediaUpdate(cur));
@@ -359,6 +378,104 @@ impl BackgroundRuntime {
                         notify_p();
 
                         std::thread::sleep(Duration::from_millis(1200));
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 4: Bluetooth & BLE Battery Monitor (PnP + WinRT + GATT BAS 1.1)
+        {
+            let (bt_tx, bt_rx) = unbounded::<Vec<BluetoothDeviceInfo>>();
+            bluetooth::spawn_bluetooth_monitor(bt_tx, stop.clone());
+            let ev_tx_bt = event_tx.clone();
+            let stop_bt = stop.clone();
+            let notify_bt = notify_ui;
+            std::thread::Builder::new()
+                .name("moonisle-bt-ev".into())
+                .spawn(move || {
+                    while !stop_bt.load(Ordering::Relaxed) {
+                        match bt_rx.recv_timeout(Duration::from_millis(300)) {
+                            Ok(devices) => {
+                                let _ = ev_tx_bt.send(WorkerEvent::BluetoothUpdate(devices));
+                                notify_bt();
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 5: Passive CapsLock / NumLock / IME Switch Monitor
+        {
+            let (in_tx, in_rx) = unbounded::<input_state::InputEvent>();
+            input_state::spawn_input_monitor(in_tx, stop.clone());
+            let ev_tx_in = event_tx.clone();
+            let stop_in = stop.clone();
+            let notify_in = notify_ui;
+            std::thread::Builder::new()
+                .name("moonisle-input-ev".into())
+                .spawn(move || {
+                    while !stop_in.load(Ordering::Relaxed) {
+                        match in_rx.recv_timeout(Duration::from_millis(250)) {
+                            Ok(ev) => {
+                                let _ = ev_tx_in.send(WorkerEvent::InputStatusOsd {
+                                    kind: ev.kind,
+                                    active: ev.active,
+                                    label: ev.label,
+                                    badge: ev.badge,
+                                });
+                                notify_in();
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .ok();
+        }
+
+        // Thread 6: Open-Meteo Persistent Weather Poller (cached immediately, refreshes every 15 min)
+        {
+            let stop_w = stop.clone();
+            let ev_tx_w = event_tx.clone();
+            let notify_w = notify_ui;
+            let cfg_w = cfg_shared.clone();
+            std::thread::Builder::new()
+                .name("moonisle-weather".into())
+                .spawn(move || {
+                    let mut city = cfg_w.lock().weather.city.clone();
+                    if let Some(cached) = weather::load_cached_weather(&city) {
+                        let _ = ev_tx_w.send(WorkerEvent::WeatherUpdate(cached));
+                        notify_w();
+                    }
+                    let mut next_fetch = Instant::now();
+                    while !stop_w.load(Ordering::Relaxed) {
+                        let forced = match weather_rx.recv_timeout(Duration::from_millis(500)) {
+                            Ok(new_city) => {
+                                city = new_city;
+                                true
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => false,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                        };
+                        if forced || Instant::now() >= next_fetch {
+                            match weather::fetch_weather(&city) {
+                                Ok(snap) => {
+                                    let _ = ev_tx_w.send(WorkerEvent::WeatherUpdate(snap));
+                                    notify_w();
+                                    next_fetch = Instant::now() + Duration::from_secs(900);
+                                }
+                                Err(err) => {
+                                    let mut fallback = weather::load_cached_weather(&city).unwrap_or_default();
+                                    fallback.error = err.to_string();
+                                    let _ = ev_tx_w.send(WorkerEvent::WeatherUpdate(fallback));
+                                    notify_w();
+                                    next_fetch = Instant::now() + Duration::from_secs(120);
+                                }
+                            }
+                        }
                     }
                 })
                 .ok();

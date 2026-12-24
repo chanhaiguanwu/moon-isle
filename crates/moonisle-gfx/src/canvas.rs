@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT,
     D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
     D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE,
+    D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE,
     D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
@@ -23,6 +24,24 @@ pub enum PhosphorWeight {
     Regular,
     Fill,
     Duotone,
+}
+
+/// macOS 26 (Tahoe) Liquid Glass optical surface presets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiquidGlassStyle {
+    Clear,
+    Tinted,
+    Frosted,
+}
+
+impl LiquidGlassStyle {
+    pub fn from_str_or_default(s: &str) -> Self {
+        match s {
+            "tinted" => Self::Tinted,
+            "frosted" => Self::Frosted,
+            _ => Self::Clear,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -379,6 +398,19 @@ impl<'a> GlassCanvas<'a> {
         self.fill_rounded_rect(cap, 1.0, Color::rgba(1.0, 1.0, 1.0, 0.45));
     }
 
+    pub fn push_clip(&self, rect: RectF) {
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&rect.to_d2d(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
     pub fn fill_rounded_rect(&self, rect: RectF, radius: f32, color: Color) {
         self.set_solid(color);
         unsafe {
@@ -563,6 +595,82 @@ impl<'a> GlassCanvas<'a> {
             self.ctx.PopLayer();
             let mut mask = params.geometricMask;
             std::mem::ManuallyDrop::drop(&mut mask);
+        }
+    }
+
+    /// Pushes a single combined continuous rounded-rect mask + opacity layer for fast animations.
+    pub fn with_rounded_clip_opacity(
+        &self,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+        draw: impl FnOnce(&Self),
+    ) {
+        if opacity <= 0.005 || rect.w <= 0.5 || rect.h <= 0.5 {
+            return;
+        }
+        unsafe {
+            let Some(geo) =
+                self.continuous_rounded_rect_geometry(rect, radius, Self::CORNER_SMOOTHING)
+            else {
+                return;
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rect.to_d2d(),
+                geometricMask: std::mem::ManuallyDrop::new(Some(geo.into())),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: opacity.clamp(0.0, 1.0),
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.ctx.PushLayer(&params, None);
+            draw(self);
+            self.ctx.PopLayer();
+            let mut mask = params.geometricMask;
+            std::mem::ManuallyDrop::drop(&mut mask);
+        }
+    }
+
+    /// Fast zero-layer bilinear center-cropped bitmap draw with scalar opacity.
+    pub fn draw_bitmap_cover_linear(&self, rect: RectF, bmp: &ID2D1Bitmap1, opacity: f32) {
+        if opacity <= 0.005 || rect.w <= 0.5 || rect.h <= 0.5 {
+            return;
+        }
+        unsafe {
+            let sz = bmp.GetSize();
+            let bw = sz.width.max(1.0);
+            let bh = sz.height.max(1.0);
+            let target_aspect = (rect.w / rect.h.max(1.0)).max(0.01);
+            let bmp_aspect = bw / bh;
+            let src = if bmp_aspect > target_aspect {
+                let crop_w = bh * target_aspect;
+                let ox = (bw - crop_w) * 0.5;
+                D2D_RECT_F {
+                    left: ox,
+                    top: 0.0,
+                    right: ox + crop_w,
+                    bottom: bh,
+                }
+            } else {
+                let crop_h = bw / target_aspect;
+                let oy = (bh - crop_h) * 0.5;
+                D2D_RECT_F {
+                    left: 0.0,
+                    top: oy,
+                    right: bw,
+                    bottom: oy + crop_h,
+                }
+            };
+            let dst = rect.to_d2d();
+            self.ctx.DrawBitmap(
+                bmp,
+                Some(&dst),
+                opacity.clamp(0.0, 1.0),
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                Some(&src),
+                None,
+            );
         }
     }
 
@@ -888,7 +996,59 @@ impl<'a> GlassCanvas<'a> {
         }
     }
 
-    /// Draws the short organic connector between the pill and its activity bubble.
+    /// Draws a group with composite opacity and optional local offset/scale transform around `anchor`.
+    pub fn with_opacity_transform(
+        &self,
+        bounds: RectF,
+        opacity: f32,
+        dx: f32,
+        dy: f32,
+        scale: f32,
+        anchor: (f32, f32),
+        draw: impl FnOnce(&Self),
+    ) {
+        if opacity <= 0.005 {
+            return;
+        }
+        let need_xform = dx.abs() > 0.05 || dy.abs() > 0.05 || (scale - 1.0).abs() > 0.002;
+        let need_layer = opacity < 0.995;
+        unsafe {
+            let mut base = Matrix3x2::identity();
+            if need_xform {
+                self.ctx.GetTransform(&mut base);
+                let local = Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: anchor.0 * (1.0 - scale) + dx,
+                    M32: anchor.1 * (1.0 - scale) + dy,
+                };
+                self.ctx.SetTransform(&(local * base));
+            }
+            if need_layer {
+                let params = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: bounds.inset(-24.0, -24.0).to_d2d(),
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: opacity.clamp(0.0, 1.0),
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                };
+                self.ctx.PushLayer(&params, None);
+            }
+            draw(self);
+            if need_layer {
+                self.ctx.PopLayer();
+            }
+            if need_xform {
+                self.ctx.SetTransform(&base);
+            }
+        }
+    }
+
+    /// Draws a concave metaball liquid neck bridge that pinches thin like a black droplet before snapping free.
     pub fn fill_liquid_neck(&self, left: f32, right: f32, cy: f32, half_height: f32, color: Color) {
         if right <= left || half_height <= 0.25 {
             return;
@@ -896,19 +1056,129 @@ impl<'a> GlassCanvas<'a> {
         unsafe {
             let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
             let Ok(sink) = geo.Open() else { return };
-            let y0 = cy - half_height;
-            let y1 = cy + half_height;
-            sink.BeginFigure(Vector2 { X: left, Y: y0 }, D2D1_FIGURE_BEGIN_FILLED);
+            let span = right - left;
+            let mid_x = left + span * 0.5;
+            let end_h = (half_height * 1.35).min(15.0);
+            let waist_h = (half_height * 0.34).max(0.6);
+            sink.BeginFigure(Vector2 { X: left, Y: cy - end_h }, D2D1_FIGURE_BEGIN_FILLED);
             sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: Vector2 { X: left + (right - left) * 0.45, Y: y0 },
-                point2: Vector2 { X: right - (right - left) * 0.35, Y: cy - half_height * 0.45 },
-                point3: Vector2 { X: right, Y: cy - half_height * 0.38 },
+                point1: Vector2 { X: left + span * 0.32, Y: cy - end_h * 0.92 },
+                point2: Vector2 { X: mid_x - span * 0.14, Y: cy - waist_h },
+                point3: Vector2 { X: mid_x, Y: cy - waist_h },
             });
-            sink.AddLine(Vector2 { X: right, Y: cy + half_height * 0.38 });
             sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: Vector2 { X: right - (right - left) * 0.35, Y: cy + half_height * 0.45 },
-                point2: Vector2 { X: left + (right - left) * 0.45, Y: y1 },
-                point3: Vector2 { X: left, Y: y1 },
+                point1: Vector2 { X: mid_x + span * 0.14, Y: cy - waist_h },
+                point2: Vector2 { X: right - span * 0.32, Y: cy - end_h * 0.92 },
+                point3: Vector2 { X: right, Y: cy - end_h },
+            });
+            sink.AddLine(Vector2 { X: right, Y: cy + end_h });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: right - span * 0.32, Y: cy + end_h * 0.92 },
+                point2: Vector2 { X: mid_x + span * 0.14, Y: cy + waist_h },
+                point3: Vector2 { X: mid_x, Y: cy + waist_h },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 { X: mid_x - span * 0.14, Y: cy + waist_h },
+                point2: Vector2 { X: left + span * 0.32, Y: cy + end_h * 0.92 },
+                point3: Vector2 { X: left, Y: cy + end_h },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                self.set_solid(color);
+                self.ctx.FillGeometry(&geo, self.solid_brush, None);
+            }
+        }
+    }
+
+    /// Draws a G1-tangent 2D metaball bridge between two horizontally aligned circles
+    /// `(x1, cy, r1)` and `(x2, cy, r2)` where `x1 < x2`. `tension` in `[0, 1]` controls
+    /// the meniscus wrap and waist pinch down to a thin liquid filament before snapping free.
+    pub fn fill_metaball_bridge(
+        &self,
+        x1: f32,
+        r1: f32,
+        x2: f32,
+        r2: f32,
+        cy: f32,
+        tension: f32,
+        color: Color,
+    ) {
+        if r1 <= 0.5 || r2 <= 0.5 || tension <= 0.001 {
+            return;
+        }
+        let d = x2 - x1;
+        if d <= (r2 - r1).abs() + 0.5 {
+            return;
+        }
+        let tension = tension.clamp(0.0, 1.0);
+        let phi1 = ((r1 - r2) / d).clamp(-1.0, 1.0).acos();
+        let phi2 = std::f32::consts::PI - phi1;
+        let (u1, u2) = if d < r1 + r2 {
+            (
+                ((r1 * r1 + d * d - r2 * r2) / (2.0 * r1 * d))
+                    .clamp(-1.0, 1.0)
+                    .acos(),
+                ((r2 * r2 + d * d - r1 * r1) / (2.0 * r2 * d))
+                    .clamp(-1.0, 1.0)
+                    .acos(),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let v = 0.28 + 0.34 * tension;
+        let theta1 = (u1 + (phi1 - u1) * v).clamp(0.20, std::f32::consts::FRAC_PI_2 - 0.02);
+        let theta2 = (u2 + (phi2 - u2) * v).clamp(0.20, std::f32::consts::FRAC_PI_2 - 0.02);
+        let p1x = x1 + r1 * theta1.cos();
+        let y1 = r1 * theta1.sin();
+        let p2x = x2 - r2 * theta2.cos();
+        let y2 = r2 * theta2.sin();
+        let dx = p2x - p1x;
+        if dx <= 0.25 {
+            return;
+        }
+        let y_avg = 0.5 * (y1 + y2);
+        let waist_h = if d < r1 + r2 {
+            let ov = ((r1 + r2 - d) / (r1 + r2)).clamp(0.0, 1.0);
+            y_avg * (0.62 + 0.34 * ov)
+        } else {
+            (y_avg * 0.62 * tension.powf(1.55)).max(0.35)
+        };
+        let drop1 = (4.0 / 3.0) * (y1 - waist_h).max(0.0);
+        let drop2 = (4.0 / 3.0) * (y2 - waist_h).max(0.0);
+        let h1 = (drop1 / theta1.cos().max(0.15))
+            .min((0.54 * dx) / theta1.sin().max(0.15))
+            .max(0.0);
+        let h2 = (drop2 / theta2.cos().max(0.15))
+            .min((0.54 * dx) / theta2.sin().max(0.15))
+            .max(0.0);
+        let (s1, c1) = theta1.sin_cos();
+        let (s2, c2) = theta2.sin_cos();
+        unsafe {
+            let Ok(geo) = self.gpu.d2d_factory.CreatePathGeometry() else { return };
+            let Ok(sink) = geo.Open() else { return };
+            sink.BeginFigure(Vector2 { X: p1x, Y: cy - y1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    X: p1x + h1 * s1,
+                    Y: cy - y1 + h1 * c1,
+                },
+                point2: Vector2 {
+                    X: p2x - h2 * s2,
+                    Y: cy - y2 + h2 * c2,
+                },
+                point3: Vector2 { X: p2x, Y: cy - y2 },
+            });
+            sink.AddLine(Vector2 { X: p2x, Y: cy + y2 });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: Vector2 {
+                    X: p2x - h2 * s2,
+                    Y: cy + y2 - h2 * c2,
+                },
+                point2: Vector2 {
+                    X: p1x + h1 * s1,
+                    Y: cy + y1 - h1 * c1,
+                },
+                point3: Vector2 { X: p1x, Y: cy + y1 },
             });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             if sink.Close().is_ok() {
@@ -1099,6 +1369,20 @@ impl<'a> GlassCanvas<'a> {
                     }
                 }
             }
+            "app-window" | "windows" => {
+                let rr = RectF::new(cx - 9.0 * scale, cy - 7.5 * scale, 18.0 * scale, 15.0 * scale);
+                self.stroke_rounded_rect(rr, 2.6 * scale, color, sw);
+                self.draw_line(
+                    cx - 9.0 * scale,
+                    cy - 2.8 * scale,
+                    cx + 9.0 * scale,
+                    cy - 2.8 * scale,
+                    color,
+                    sw * 0.85,
+                );
+                self.fill_circle(cx - 5.6 * scale, cy - 5.1 * scale, 0.9 * scale, color);
+                self.fill_circle(cx - 2.6 * scale, cy - 5.1 * scale, 0.9 * scale, color);
+            }
             "grid-four" | "grid" => {
                 for (x, y) in [(-5.0, -5.0), (5.0, -5.0), (-5.0, 5.0), (5.0, 5.0)] {
                     let rr = RectF::new(cx + (x - 3.0) * scale, cy + (y - 3.0) * scale, 6.0 * scale, 6.0 * scale);
@@ -1259,6 +1543,166 @@ impl<'a> GlassCanvas<'a> {
                 line(self, p(-8.0, 0.0), p(-2.0, 6.0), color);
                 line(self, p(-2.0, 6.0), p(9.0, -7.0), color);
             }
+            "bluetooth" | "bt" => {
+                line(self, p(0.0, -9.0), p(0.0, 9.0), color);
+                line(self, p(0.0, -9.0), p(6.0, -4.0), color);
+                line(self, p(6.0, -4.0), p(-5.5, 4.5), color);
+                line(self, p(0.0, 9.0), p(6.0, 4.0), color);
+                line(self, p(6.0, 4.0), p(-5.5, -4.5), color);
+            }
+            "headphones" => {
+                line(self, p(-8.0, 3.0), p(-8.0, -2.0), color);
+                line(self, p(-8.0, -2.0), p(-5.5, -6.5), color);
+                line(self, p(-5.5, -6.5), p(0.0, -8.5), color);
+                line(self, p(0.0, -8.5), p(5.5, -6.5), color);
+                line(self, p(5.5, -6.5), p(8.0, -2.0), color);
+                line(self, p(8.0, -2.0), p(8.0, 3.0), color);
+                self.fill_rounded_rect(RectF::new(cx - 9.5 * scale, cy + 1.0 * scale, 4.2 * scale, 7.5 * scale), 2.0 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx + 5.3 * scale, cy + 1.0 * scale, 4.2 * scale, 7.5 * scale), 2.0 * scale, color);
+            }
+            "earbuds" => {
+                fill_circle(self, -5.0, -3.0, 3.2, color);
+                line(self, p(-3.5, -0.5), p(-3.5, 8.0), color);
+                fill_circle(self, 5.0, -3.0, 3.2, color);
+                line(self, p(3.5, -0.5), p(3.5, 8.0), color);
+            }
+            "mouse" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 6.0 * scale, cy - 9.0 * scale, 12.0 * scale, 18.0 * scale),
+                    6.0 * scale,
+                    color,
+                    sw,
+                );
+                line(self, p(0.0, -5.0), p(0.0, -1.5), color);
+            }
+            "keyboard" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 10.0 * scale, cy - 5.5 * scale, 20.0 * scale, 11.0 * scale),
+                    2.2 * scale,
+                    color,
+                    sw,
+                );
+                for x in [-6.0, -2.0, 2.0, 6.0] {
+                    fill_circle(self, x, -1.5, 0.9, color);
+                }
+                line(self, p(-5.0, 2.5), p(5.0, 2.5), color);
+            }
+            "gamepad" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 9.5 * scale, cy - 5.5 * scale, 19.0 * scale, 11.0 * scale),
+                    4.5 * scale,
+                    color,
+                    sw,
+                );
+                line(self, p(-6.0, 0.0), p(-2.5, 0.0), color);
+                line(self, p(-4.25, -1.75), p(-4.25, 1.75), color);
+                fill_circle(self, 3.5, -1.2, 1.1, color);
+                fill_circle(self, 5.8, 1.2, 1.1, color);
+            }
+            "speaker" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 6.5 * scale, cy - 9.0 * scale, 13.0 * scale, 18.0 * scale),
+                    2.5 * scale,
+                    color,
+                    sw,
+                );
+                outline_circle(self, 0.0, -4.5, 1.6, color);
+                outline_circle(self, 0.0, 3.0, 3.4, color);
+            }
+            "moon" => {
+                outline_circle(self, 0.0, 0.0, 7.0, color);
+                self.fill_circle(cx + 3.2 * scale, cy - 2.6 * scale, 5.6 * scale, Color::rgba(0.0, 0.0, 0.0, 0.92));
+            }
+            "cloud" => {
+                self.fill_circle(cx - 3.5 * scale, cy + 1.5 * scale, 4.5 * scale, color);
+                self.fill_circle(cx + 1.5 * scale, cy - 1.5 * scale, 5.6 * scale, color);
+                self.fill_circle(cx + 6.0 * scale, cy + 2.2 * scale, 3.8 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.5 * scale, cy + 1.0 * scale, 16.5 * scale, 5.2 * scale), 2.6 * scale, color);
+            }
+            "cloud-sun" | "weather" => {
+                let sun_c = Color::rgb_u8(255, 204, 0, color.a);
+                fill_circle(self, 3.5, -4.0, 4.0, sun_c);
+                self.fill_circle(cx - 4.0 * scale, cy + 2.5 * scale, 4.0 * scale, color);
+                self.fill_circle(cx + 0.5 * scale, cy + 0.0 * scale, 4.8 * scale, color);
+                self.fill_circle(cx + 4.8 * scale, cy + 3.0 * scale, 3.2 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.8 * scale, cy + 2.0 * scale, 15.2 * scale, 4.6 * scale), 2.3 * scale, color);
+            }
+            "cloud-rain" => {
+                self.fill_circle(cx - 3.5 * scale, cy - 1.0 * scale, 4.0 * scale, color);
+                self.fill_circle(cx + 1.2 * scale, cy - 3.5 * scale, 4.8 * scale, color);
+                self.fill_circle(cx + 5.5 * scale, cy - 0.5 * scale, 3.2 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.2 * scale, cy - 1.5 * scale, 15.2 * scale, 4.2 * scale), 2.1 * scale, color);
+                let drop = Color::rgb_u8(90, 185, 255, color.a);
+                for x in [-4.5, 0.0, 4.5] {
+                    line(self, p(x, 5.0), p(x - 1.5, 8.5), drop);
+                }
+            }
+            "cloud-snow" => {
+                self.fill_circle(cx - 3.5 * scale, cy - 1.0 * scale, 4.0 * scale, color);
+                self.fill_circle(cx + 1.2 * scale, cy - 3.5 * scale, 4.8 * scale, color);
+                self.fill_circle(cx + 5.5 * scale, cy - 0.5 * scale, 3.2 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.2 * scale, cy - 1.5 * scale, 15.2 * scale, 4.2 * scale), 2.1 * scale, color);
+                for x in [-4.0, 0.5, 5.0] {
+                    fill_circle(self, x, 6.8, 1.3, color);
+                }
+            }
+            "cloud-lightning" => {
+                self.fill_circle(cx - 3.5 * scale, cy - 2.0 * scale, 4.0 * scale, color);
+                self.fill_circle(cx + 1.2 * scale, cy - 4.2 * scale, 4.6 * scale, color);
+                self.fill_circle(cx + 5.5 * scale, cy - 1.5 * scale, 3.2 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.2 * scale, cy - 2.5 * scale, 15.2 * scale, 4.0 * scale), 2.0 * scale, color);
+                let bolt = Color::rgb_u8(255, 214, 10, color.a);
+                self.fill_triangle(p(1.0, 2.0), p(-3.5, 6.2), p(1.0, 6.2), bolt);
+                self.fill_triangle(p(0.0, 5.2), p(3.8, 5.2), p(-1.0, 10.2), bolt);
+            }
+            "cloud-fog" => {
+                self.fill_circle(cx - 3.5 * scale, cy - 2.0 * scale, 3.8 * scale, color);
+                self.fill_circle(cx + 1.2 * scale, cy - 4.0 * scale, 4.5 * scale, color);
+                self.fill_rounded_rect(RectF::new(cx - 7.0 * scale, cy - 2.2 * scale, 14.0 * scale, 3.8 * scale), 1.9 * scale, color);
+                line(self, p(-7.0, 4.2), p(7.0, 4.2), muted);
+                line(self, p(-5.0, 7.6), p(5.5, 7.6), muted);
+            }
+            "caps-lock" => {
+                // Upward shift-lock arrow + bar
+                line(self, p(0.0, -8.5), p(-7.0, -1.0), color);
+                line(self, p(0.0, -8.5), p(7.0, -1.0), color);
+                line(self, p(-7.0, -1.0), p(-3.5, -1.0), color);
+                line(self, p(7.0, -1.0), p(3.5, -1.0), color);
+                line(self, p(-3.5, -1.0), p(-3.5, 4.0), color);
+                line(self, p(3.5, -1.0), p(3.5, 4.0), color);
+                line(self, p(-3.5, 4.0), p(3.5, 4.0), color);
+                self.fill_rounded_rect(RectF::new(cx - 4.5 * scale, cy + 6.5 * scale, 9.0 * scale, 2.4 * scale), 1.2 * scale, color);
+            }
+            "num-lock" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 8.5 * scale, cy - 8.5 * scale, 17.0 * scale, 17.0 * scale),
+                    3.2 * scale,
+                    color,
+                    sw,
+                );
+                line(self, p(-3.0, -4.5), p(-3.0, 4.5), color);
+                line(self, p(3.0, -4.5), p(3.0, 4.5), color);
+                line(self, p(-4.8, -1.8), p(4.8, -1.8), color);
+                line(self, p(-4.8, 1.8), p(4.8, 1.8), color);
+            }
+            "globe" => {
+                outline_circle(self, 0.0, 0.0, 8.0, color);
+                line(self, p(-8.0, 0.0), p(8.0, 0.0), color);
+                line(self, p(0.0, -8.0), p(0.0, 8.0), color);
+                line(self, p(-6.5, -4.2), p(6.5, -4.2), muted);
+                line(self, p(-6.5, 4.2), p(6.5, 4.2), muted);
+            }
+            "terminal" | "agent" => {
+                self.stroke_rounded_rect(
+                    RectF::new(cx - 9.5 * scale, cy - 7.5 * scale, 19.0 * scale, 15.0 * scale),
+                    2.8 * scale,
+                    color,
+                    sw,
+                );
+                line(self, p(-5.5, -3.0), p(-2.0, 0.0), color);
+                line(self, p(-2.0, 0.0), p(-5.5, 3.0), color);
+                line(self, p(0.5, 3.2), p(5.5, 3.2), color);
+            }
             _ => {}
         }
     }
@@ -1268,8 +1712,12 @@ impl<'a> GlassCanvas<'a> {
         let kind = match tab_id {
             "media" => "music-notes",
             "focus" => "timer",
+            "weather" => "cloud-sun",
+            "bt" => "bluetooth",
+            "agent" => "terminal",
             "notif" => "bell",
             "shelf" => "folder",
+            "windows" => "app-window",
             "ai" => "sparkle",
             _ => "lightning",
         };
@@ -1390,6 +1838,161 @@ impl<'a> GlassCanvas<'a> {
         // Crisp inner glass rim + outer dark contrast hairline
         self.stroke_rounded_rect(rect.inset(0.5, 0.5), radius, theme.glass_border, 1.0);
         self.stroke_rounded_rect(rect, radius + 0.5, theme.glass_outer_ring, 0.85);
+    }
+
+    /// Draws a macOS 26 (Tahoe) Liquid Glass surface with optical translucency,
+    /// dual top/bottom specular caustics, inner refractive rim, and optional color tint wash.
+    pub fn draw_liquid_glass_26(
+        &self,
+        rect: RectF,
+        radius: f32,
+        theme: &Theme,
+        style: LiquidGlassStyle,
+        tint: Option<Color>,
+        opacity_scale: f32,
+    ) {
+        let op = opacity_scale.clamp(0.45, 1.25);
+
+        // Multi-layer soft ambient drop shadow
+        let shadow_base = if theme.dark { 0.36 } else { 0.18 };
+        for (dy, spread, mul) in [
+            (5.0_f32, 6.0_f32, 0.18_f32),
+            (3.0, 3.0, 0.24),
+            (1.2, 1.2, 0.30),
+        ] {
+            let sr = RectF::new(
+                rect.x - spread,
+                rect.y + dy - spread * 0.35,
+                rect.w + spread * 2.0,
+                rect.h + spread * 1.35,
+            );
+            self.fill_rounded_rect(
+                sr,
+                radius + spread * 0.5,
+                Color::rgba(0.0, 0.0, 0.0, (shadow_base * mul * op).min(0.42)),
+            );
+        }
+
+        // Translucent optical glass body tuned per macOS 26 material preset
+        let (a_top, a_bot, sheen_a, top_line_a, bot_line_a, rim_a, outer_a) = match (style, theme.dark) {
+            (LiquidGlassStyle::Clear, true) => (0.28, 0.19, 0.24, 0.68, 0.28, 0.36, 0.34),
+            (LiquidGlassStyle::Clear, false) => (0.34, 0.22, 0.36, 0.78, 0.34, 0.58, 0.14),
+            (LiquidGlassStyle::Tinted, true) => (0.50, 0.38, 0.18, 0.50, 0.22, 0.28, 0.42),
+            (LiquidGlassStyle::Tinted, false) => (0.58, 0.44, 0.30, 0.62, 0.26, 0.54, 0.15),
+            (LiquidGlassStyle::Frosted, true) => (0.76, 0.66, 0.13, 0.36, 0.16, 0.22, 0.48),
+            (LiquidGlassStyle::Frosted, false) => (0.82, 0.70, 0.24, 0.48, 0.20, 0.60, 0.16),
+        };
+        let (top_c, bot_c) = if theme.dark {
+            (
+                Color::rgb_u8(46, 48, 60, (a_top * op).clamp(0.10, 0.94)),
+                Color::rgb_u8(20, 22, 30, (a_bot * op).clamp(0.08, 0.94)),
+            )
+        } else {
+            (
+                Color::rgb_u8(255, 255, 255, (a_top * op).clamp(0.14, 0.96)),
+                Color::rgb_u8(236, 240, 248, (a_bot * op).clamp(0.12, 0.94)),
+            )
+        };
+        self.fill_gradient_rounded_rect(rect, radius, top_c, bot_c);
+
+        // Optional subtle liquid tint wash
+        if let Some(t) = tint {
+            let wash_top = if matches!(style, LiquidGlassStyle::Clear) { 0.22 } else { 0.16 };
+            let wash_bot = if matches!(style, LiquidGlassStyle::Clear) { 0.08 } else { 0.06 };
+            self.fill_gradient_rounded_rect(
+                rect.inset(0.5, 0.5),
+                (radius - 0.5).max(1.0),
+                t.with_alpha((wash_top * op).min(0.45)),
+                t.with_alpha((wash_bot * op).min(0.28)),
+            );
+        }
+
+        // Upper curved liquid sheen strip
+        let sheen_h = (rect.h * 0.44).min(52.0);
+        let sheen = RectF::new(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(4.0), sheen_h);
+        self.fill_gradient_rounded_rect(
+            sheen,
+            (radius - 1.0).max(1.0),
+            Color::rgba(1.0, 1.0, 1.0, sheen_a),
+            Color::rgba(1.0, 1.0, 1.0, 0.0),
+        );
+
+        // Subtle upward bounce reflection near bottom lip
+        let bounce_h = 17.0_f32.min(rect.h * 0.22);
+        let bounce = RectF::new(
+            rect.x + 2.0,
+            rect.bottom() - bounce_h - 1.0,
+            (rect.w - 4.0).max(4.0),
+            bounce_h,
+        );
+        self.fill_gradient_rounded_rect(
+            bounce,
+            (radius - 1.5).max(1.0),
+            Color::rgba(1.0, 1.0, 1.0, 0.0),
+            Color::rgba(1.0, 1.0, 1.0, if theme.dark { 0.075 } else { 0.16 }),
+        );
+
+        // Crisp top specular light-catch hairline & bottom caustic hairline
+        let line_inset = (radius * 0.85).min(rect.w * 0.35);
+        self.draw_line(
+            rect.x + line_inset,
+            rect.y + 1.0,
+            rect.right() - line_inset,
+            rect.y + 1.0,
+            Color::rgba(1.0, 1.0, 1.0, top_line_a),
+            1.2,
+        );
+        self.draw_line(
+            rect.x + line_inset,
+            rect.bottom() - 1.0,
+            rect.right() - line_inset,
+            rect.bottom() - 1.0,
+            Color::rgba(1.0, 1.0, 1.0, bot_line_a),
+            0.85,
+        );
+
+        // Inner refractive glass rim + subtle outer contrast ring
+        self.stroke_rounded_rect(
+            rect.inset(0.6, 0.6),
+            radius,
+            Color::rgba(1.0, 1.0, 1.0, rim_a),
+            1.05,
+        );
+        self.stroke_rounded_rect(
+            rect,
+            radius + 0.4,
+            Color::rgba(0.0, 0.0, 0.0, outer_a),
+            0.85,
+        );
+    }
+
+    /// Draws a crisp macOS 26 colorful 3×3 dot matrix Launchpad icon centered inside `rect`.
+    pub fn draw_launchpad_glyph(&self, rect: RectF, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        let side = rect.w.min(rect.h);
+        let cell = side / 3.0;
+        let dot_sz = (cell * 0.62).max(2.0);
+        let ox = rect.cx() - side * 0.5;
+        let oy = rect.cy() - side * 0.5;
+        let colors = [
+            Color::rgb_u8(255, 95, 87, a),   // coral
+            Color::rgb_u8(255, 179, 64, a),  // amber
+            Color::rgb_u8(52, 211, 153, a),  // mint
+            Color::rgb_u8(56, 189, 248, a),  // sky
+            Color::rgb_u8(59, 130, 246, a),  // blue
+            Color::rgb_u8(129, 140, 248, a), // indigo
+            Color::rgb_u8(192, 132, 252, a), // violet
+            Color::rgb_u8(244, 114, 182, a), // pink
+            Color::rgba(1.0, 1.0, 1.0, 0.92 * a),
+        ];
+        for i in 0..9 {
+            let col = (i % 3) as f32;
+            let row = (i / 3) as f32;
+            let cx = ox + (col + 0.5) * cell;
+            let cy = oy + (row + 0.5) * cell;
+            let dr = RectF::new(cx - dot_sz * 0.5, cy - dot_sz * 0.5, dot_sz, dot_sz);
+            self.fill_rounded_rect(dr, dot_sz * 0.30, colors[i]);
+        }
     }
 
     pub fn draw_text(

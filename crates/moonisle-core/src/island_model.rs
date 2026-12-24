@@ -1,5 +1,6 @@
-use crate::config::IslandConfig;
-use crate::state::IslandRuntimeState;
+use crate::config::{BluetoothConfig, IslandConfig};
+use crate::state::{BluetoothDeviceInfo, BtDeviceKind, IslandRuntimeState};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActivityKind {
@@ -73,6 +74,9 @@ pub fn is_island_visible(cfg: &IslandConfig) -> bool {
         let m = &cfg.modules;
         if !m.media.enabled
             && !m.timer.enabled
+            && !m.weather.enabled
+            && !m.bluetooth.enabled
+            && !m.agent.enabled
             && !m.notif.enabled
             && !m.shelf.enabled
             && !m.note.enabled
@@ -110,6 +114,18 @@ pub fn get_visible_tabs(cfg: &IslandConfig) -> Vec<IslandTab> {
                     });
                 }
             }
+            "weather" if cfg.modules.weather.enabled => tabs.push(IslandTab {
+                id: "weather".into(),
+                label: "天气".into(),
+            }),
+            "bt" if cfg.modules.bluetooth.enabled => tabs.push(IslandTab {
+                id: "bt".into(),
+                label: "设备".into(),
+            }),
+            "agent" if cfg.modules.agent.enabled => tabs.push(IslandTab {
+                id: "agent".into(),
+                label: "CLI".into(),
+            }),
             "notif" if cfg.modules.notif.enabled => tabs.push(IslandTab {
                 id: "notif".into(),
                 label: "通知".into(),
@@ -303,6 +319,190 @@ pub fn resolve_activities(cfg: &IslandConfig, st: &IslandRuntimeState) -> Vec<Co
         .collect()
 }
 
+pub const LEFT_WING_REST_GAP: f32 = 9.5;
+pub const LEFT_WING_METABALL_MAX_GAP: f32 = 7.2;
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if (edge1 - edge0).abs() <= f32::EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LeftWingGeom {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub wing_cap_x: f32,
+    pub wing_r: f32,
+    pub pill_cap_x: f32,
+    pub pill_r: f32,
+    pub gap: f32,
+    pub neck_tension: f32,
+    pub rim_alpha: f32,
+    pub shadow_alpha: f32,
+    pub content_alpha: f32,
+}
+
+/// Computes the Apple-style cell/droplet mitosis geometry for the left resident wing.
+/// `split_raw` drives droplet emergence from inside the main pill (allowing spring overshoot > 1.0);
+/// `bloom_raw` independently blooms the circular droplet into the full weather/battery capsule.
+pub fn compute_left_wing_geom(
+    pill_x: f32,
+    pill_cy: f32,
+    pill_h: f32,
+    is_notch: bool,
+    full_lw: f32,
+    split_raw: f32,
+    bloom_raw: f32,
+    split_vel: f32,
+) -> LeftWingGeom {
+    let s_raw = split_raw.clamp(0.0, 1.15);
+    let s = s_raw.clamp(0.0, 1.0);
+    let b_raw = bloom_raw.clamp(0.0, 1.12);
+    let b = b_raw.clamp(0.0, 1.0);
+    let full_h = 32.0_f32.min(pill_h);
+    let pill_left_edge = if is_notch { pill_x + 7.0 } else { pill_x };
+    let pill_r = if is_notch {
+        (pill_h * 0.44).min(14.5)
+    } else {
+        pill_h * 0.5
+    };
+    let pill_cap_x = pill_left_edge + pill_r;
+
+    let base_h = full_h * (0.64 + 0.36 * smoothstep(0.0, 0.48, s));
+    let speed_stretch = (split_vel.abs() * 0.22).clamp(0.0, 1.0) * (1.0 - b * 0.78);
+    let lh = (base_h - speed_stretch * 1.8).clamp(16.0, full_h + 1.5);
+    let circle_w = lh + speed_stretch * 3.0;
+    let lw = (circle_w + (full_lw - circle_w) * b_raw).max(lh);
+
+    let wing_r = lh * 0.5;
+    let start_cap_x = pill_left_edge + 11.0;
+    let end_cap_x = pill_left_edge - LEFT_WING_REST_GAP - wing_r;
+    let travel_t = if s_raw <= 1.0 {
+        s_raw.powf(0.84)
+    } else {
+        1.0 + (s_raw - 1.0) * 0.84
+    };
+    let wing_cap_x = start_cap_x + (end_cap_x - start_cap_x) * travel_t;
+    let lr_right = wing_cap_x + wing_r;
+    let x = lr_right - lw;
+    let y = (pill_cy - lh * 0.5).max(1.0);
+
+    let gap = (pill_cap_x - wing_cap_x) - (pill_r + wing_r);
+    let neck_tension = if gap < LEFT_WING_METABALL_MAX_GAP
+        && (pill_cap_x - wing_cap_x) > (pill_r - wing_r).abs() + 0.5
+    {
+        (1.0 - (gap.max(0.0) / LEFT_WING_METABALL_MAX_GAP)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let rim_alpha = smoothstep(
+        LEFT_WING_METABALL_MAX_GAP * 0.78,
+        LEFT_WING_METABALL_MAX_GAP + 1.8,
+        gap,
+    );
+    let shadow_alpha = smoothstep(0.18, 0.72, s);
+    let content_alpha = smoothstep(0.36, 0.94, b);
+
+    LeftWingGeom {
+        x,
+        y,
+        w: lw,
+        h: lh,
+        wing_cap_x,
+        wing_r,
+        pill_cap_x,
+        pill_r,
+        gap,
+        neck_tension,
+        rim_alpha,
+        shadow_alpha,
+        content_alpha,
+    }
+}
+
+pub fn resident_hover_split_target(
+    cfg: &IslandConfig,
+    eligible: bool,
+    hover_inside: bool,
+    current_target: bool,
+    since_elapsed: Duration,
+) -> Option<bool> {
+    if !cfg.resident_hover_reveal || !eligible {
+        return current_target.then_some(false);
+    }
+    if hover_inside == current_target {
+        return None;
+    }
+    let dwell = if hover_inside {
+        Duration::from_millis(120)
+    } else {
+        Duration::from_millis(300)
+    };
+    (since_elapsed >= dwell).then_some(hover_inside)
+}
+
+pub fn select_resident_bt_devices(
+    devices: &[BluetoothDeviceInfo],
+    cfg: &BluetoothConfig,
+) -> Vec<BluetoothDeviceInfo> {
+    if !cfg.enabled || !cfg.resident_enabled {
+        return Vec::new();
+    }
+    let limit = cfg.max_resident.clamp(1, 4) as usize;
+    let connected: Vec<&BluetoothDeviceInfo> = devices
+        .iter()
+        .filter(|d| d.connected && d.kind != BtDeviceKind::Phone)
+        .collect();
+    let mut picked: Vec<BluetoothDeviceInfo> = Vec::new();
+    for pin_id in &cfg.pinned_ids {
+        if picked.len() >= limit {
+            break;
+        }
+        if let Some(d) = connected.iter().find(|d| &d.id == pin_id) {
+            picked.push((*d).clone());
+        }
+    }
+    if picked.len() < limit {
+        let mut rest: Vec<&BluetoothDeviceInfo> = connected
+            .iter()
+            .copied()
+            .filter(|d| d.battery.is_some() && !picked.iter().any(|p| p.id == d.id))
+            .collect();
+        rest.sort_by_key(|d| (d.battery.unwrap_or(101), d.name.as_str()));
+        for d in rest {
+            if picked.len() >= limit {
+                break;
+            }
+            picked.push(d.clone());
+        }
+    }
+    if picked.is_empty() {
+        let mut fallback: Vec<&BluetoothDeviceInfo> = connected
+            .into_iter()
+            .filter(|d| {
+                matches!(
+                    d.kind,
+                    BtDeviceKind::Headphones
+                        | BtDeviceKind::Earbuds
+                        | BtDeviceKind::Mouse
+                        | BtDeviceKind::Keyboard
+                        | BtDeviceKind::Gamepad
+                )
+            })
+            .collect();
+        fallback.sort_by_key(|d| d.name.as_str());
+        for d in fallback.into_iter().take(limit) {
+            picked.push(d.clone());
+        }
+    }
+    picked
+}
+
 pub fn resolve_compact_slot(cfg: &IslandConfig, st: &IslandRuntimeState) -> CompactSlot {
     resolve_activities(cfg, st).into_iter().next().unwrap_or(CompactSlot {
         kind: ActivityKind::Idle,
@@ -380,5 +580,154 @@ mod tests {
         assert!(resolve_activities(&cfg, &st).is_empty());
         let slot = resolve_compact_slot(&cfg, &st);
         assert_eq!(slot.slot, "idle");
+    }
+
+    #[test]
+    fn resident_bt_limits_to_two_lowest_battery_and_excludes_phones() {
+        let cfg = BluetoothConfig::default();
+        assert_eq!(cfg.max_resident, 2);
+        let devices = vec![
+            BluetoothDeviceInfo {
+                id: "phone".into(),
+                name: "iPhone".into(),
+                kind: BtDeviceKind::Phone,
+                battery: Some(5),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "kb".into(),
+                name: "Keyboard".into(),
+                kind: BtDeviceKind::Keyboard,
+                battery: Some(90),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "mouse".into(),
+                name: "Mouse".into(),
+                kind: BtDeviceKind::Mouse,
+                battery: Some(25),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "buds".into(),
+                name: "AirPods Pro".into(),
+                kind: BtDeviceKind::Earbuds,
+                battery: Some(60),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "off".into(),
+                name: "Offline".into(),
+                kind: BtDeviceKind::Mouse,
+                battery: Some(1),
+                connected: false,
+                ..Default::default()
+            },
+        ];
+        let res = select_resident_bt_devices(&devices, &cfg);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].id, "mouse");
+        assert_eq!(res[1].id, "buds");
+    }
+
+    #[test]
+    fn resident_hover_split_respects_dwell_and_eligibility() {
+        let cfg = IslandConfig::default();
+        assert!(cfg.resident_hover_reveal);
+        assert_eq!(
+            resident_hover_split_target(&cfg, true, true, false, Duration::from_millis(119)),
+            None
+        );
+        assert_eq!(
+            resident_hover_split_target(&cfg, true, true, false, Duration::from_millis(120)),
+            Some(true)
+        );
+        assert_eq!(
+            resident_hover_split_target(&cfg, true, false, true, Duration::from_millis(299)),
+            None
+        );
+        assert_eq!(
+            resident_hover_split_target(&cfg, true, false, true, Duration::from_millis(300)),
+            Some(false)
+        );
+        assert_eq!(
+            resident_hover_split_target(&cfg, false, true, true, Duration::from_millis(0)),
+            Some(false)
+        );
+        let mut off = IslandConfig::default();
+        off.resident_hover_reveal = false;
+        assert_eq!(
+            resident_hover_split_target(&off, true, true, false, Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn resident_bt_honors_pinned_ids_first() {
+        let mut cfg = BluetoothConfig::default();
+        cfg.pinned_ids = vec!["kb".into()];
+        let devices = vec![
+            BluetoothDeviceInfo {
+                id: "kb".into(),
+                name: "Keyboard".into(),
+                kind: BtDeviceKind::Keyboard,
+                battery: Some(90),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "mouse".into(),
+                name: "Mouse".into(),
+                kind: BtDeviceKind::Mouse,
+                battery: Some(25),
+                connected: true,
+                ..Default::default()
+            },
+            BluetoothDeviceInfo {
+                id: "buds".into(),
+                name: "AirPods".into(),
+                kind: BtDeviceKind::Earbuds,
+                battery: Some(60),
+                connected: true,
+                ..Default::default()
+            },
+        ];
+        let res = select_resident_bt_devices(&devices, &cfg);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].id, "kb");
+        assert_eq!(res[1].id, "mouse");
+    }
+
+    #[test]
+    fn left_wing_geom_mitosis_invariants() {
+        let pill_x = 300.0;
+        let pill_cy = 18.0;
+        let pill_h = 32.0;
+        let full_lw = 148.0;
+
+        let tucked = compute_left_wing_geom(pill_x, pill_cy, pill_h, false, full_lw, 0.0, 0.0, 0.0);
+        assert!(tucked.x >= pill_x, "tucked droplet must start inside pill, x={}", tucked.x);
+        assert_eq!(tucked.rim_alpha, 0.0);
+        assert_eq!(tucked.content_alpha, 0.0);
+
+        let budding = compute_left_wing_geom(pill_x, pill_cy, pill_h, false, full_lw, 0.65, 0.2, 3.0);
+        assert!(budding.neck_tension > 0.0, "expected metaball neck while emerging");
+        assert_eq!(budding.rim_alpha, 0.0, "rim must stay hidden while liquid neck is attached");
+
+        let settled = compute_left_wing_geom(pill_x, pill_cy, pill_h, false, full_lw, 1.0, 1.0, 0.0);
+        assert!(settled.gap >= LEFT_WING_METABALL_MAX_GAP);
+        assert_eq!(settled.neck_tension, 0.0);
+        assert_eq!(settled.rim_alpha, 1.0);
+        assert_eq!(settled.content_alpha, 1.0);
+        assert!((settled.w - full_lw).abs() < 0.01);
+
+        let overshoot = compute_left_wing_geom(pill_x, pill_cy, pill_h, false, full_lw, 1.06, 1.04, 0.5);
+        assert!(overshoot.x < settled.x);
+        assert_eq!(overshoot.neck_tension, 0.0);
+        assert!(overshoot.x.is_finite() && overshoot.w.is_finite() && overshoot.h.is_finite());
     }
 }

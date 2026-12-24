@@ -37,16 +37,67 @@ fn save_custom_entries(entries: &[AppEntry]) {
     }
 }
 
+/// Detected MyDockFinder installation and runtime environment.
+#[derive(Debug, Clone, Default)]
+pub struct MyDockFinderEnv {
+    pub installed: bool,
+    pub running: bool,
+    pub root_dir: Option<PathBuf>,
+    pub has_launchpad_dir: bool,
+}
+
+fn is_mydockfinder_dir(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "config.ini",
+        "padconfig.xml",
+        "Dock_64.exe",
+        "MyDock.exe",
+        "Dock.exe",
+        "launchpad",
+    ];
+    MARKERS.iter().any(|m| dir.join(m).exists())
+}
+
 /// Finds MyDockFinder's root directory (from running process first, then common install paths).
 pub fn mydockfinder_root_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = finder_install_dir() {
         candidates.push(dir);
     }
-    candidates.push(PathBuf::from(r"D:\MyDockFinder"));
-    candidates.push(PathBuf::from(r"C:\Program Files\MyDockFinder"));
-    candidates.push(PathBuf::from(r"C:\Program Files (x86)\MyDockFinder"));
-    candidates.into_iter().find(|p| p.is_dir())
+    for path in [
+        r"C:\MyDockFinder",
+        r"D:\MyDockFinder",
+        r"E:\MyDockFinder",
+        r"C:\Program Files\MyDockFinder",
+        r"C:\Program Files (x86)\MyDockFinder",
+        r"C:\Program Files (x86)\Steam\steamapps\common\MyDockFinder",
+        r"D:\SteamLibrary\steamapps\common\MyDockFinder",
+        r"E:\SteamLibrary\steamapps\common\MyDockFinder",
+        r"D:\Steam\steamapps\common\MyDockFinder",
+    ] {
+        candidates.push(PathBuf::from(path));
+    }
+    candidates.into_iter().find(|p| is_mydockfinder_dir(p))
+}
+
+/// Unified detection snapshot for MyDockFinder presence, runtime status, and launchpad folder.
+pub fn detect_mydockfinder() -> MyDockFinderEnv {
+    let running = finder_install_dir().is_some()
+        || crate::finder_watch::finder_bar_snapshot().visible;
+    let root_dir = mydockfinder_root_dir();
+    let installed = root_dir.is_some();
+    let has_launchpad_dir = root_dir
+        .as_ref()
+        .is_some_and(|p| p.join("launchpad").is_dir());
+    MyDockFinderEnv {
+        installed,
+        running,
+        root_dir,
+        has_launchpad_dir,
+    }
 }
 
 /// Finds MyDockFinder's `launchpad` folder (from running process first, then common install paths).
@@ -286,14 +337,121 @@ pub fn add_dropped_shortcuts(paths: &[String]) -> usize {
     added
 }
 
-/// Prefer MyDockFinder's launchpad folder + user-dragged MoonIsle shortcuts;
-/// fall back to Start Menu only when neither has any shortcuts.
-pub fn scan_apps() -> Vec<AppEntry> {
+/// Returns true if `path` belongs to MoonIsle's own custom launchpad directory or `custom_apps.json`.
+pub fn is_custom_entry(path: &str) -> bool {
+    if let Some(custom_dir) = custom_launchpad_dir() {
+        if Path::new(path).starts_with(&custom_dir) {
+            return true;
+        }
+    }
+    load_custom_entries()
+        .iter()
+        .any(|e| e.path.eq_ignore_ascii_case(path))
+}
+
+/// Adds an entry chosen from the built-in installed-apps catalog into MoonIsle's launchpad.
+pub fn add_catalog_entry(name: &str, path: &str) -> bool {
+    let src = Path::new(path);
+    if !src.exists() {
+        return false;
+    }
+    let ext = src
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "lnk" | "url") {
+        if let (Some(dir), Some(fname)) = (custom_launchpad_dir(), src.file_name()) {
+            let dst = dir.join(fname);
+            if dst.exists() {
+                return true;
+            }
+            if src != dst && fs::copy(src, &dst).is_ok() {
+                return true;
+            }
+        }
+    }
+    let mut list = load_custom_entries();
+    if list.iter().any(|e| e.path.eq_ignore_ascii_case(path)) {
+        return false;
+    }
+    list.push(AppEntry {
+        name: name.to_string(),
+        path: path.to_string(),
+    });
+    save_custom_entries(&list);
+    true
+}
+
+fn is_noise_shortcut_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    if matches!(lower.as_str(), "help" | "帮助" | "说明" | "文档") {
+        return true;
+    }
+    const NOISE_KEYWORDS: &[&str] = &[
+        "uninstall",
+        "卸载",
+        "readme",
+        "read me",
+        "license",
+        "许可",
+        "changelog",
+        "release notes",
+        "documentation",
+        "manual",
+        "帮助文档",
+        "使用说明",
+        "官网",
+        "主页",
+        "website",
+        "homepage",
+        "report a bug",
+        "repair",
+        "修复工具",
+        "更新日志",
+    ];
+    NOISE_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn desktop_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(d) = dirs::desktop_dir() {
+        if d.is_dir() {
+            roots.push(d);
+        }
+    }
+    let public = PathBuf::from(r"C:\Users\Public\Desktop");
+    if public.is_dir() {
+        roots.push(public);
+    }
+    roots
+}
+
+fn start_menu_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(p) = std::env::var_os("APPDATA") {
+        let d = PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs");
+        if d.is_dir() {
+            roots.push(d);
+        }
+    }
+    if let Some(p) = std::env::var_os("ProgramData") {
+        let d = PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs");
+        if d.is_dir() {
+            roots.push(d);
+        }
+    }
+    roots
+}
+
+/// Scans launchpad apps respecting user source preference and optional MyDockFinder sync.
+/// Always includes MoonIsle's own custom/dragged entries first.
+pub fn scan_apps_with_options(source_mode: &str, sync_mydockfinder: bool) -> Vec<AppEntry> {
     let mut apps = Vec::new();
     let mut seen = HashSet::new();
 
     if let Some(dir) = custom_launchpad_dir() {
-        scan_level(&dir, 0, &mut seen, &mut apps);
+        scan_level(&dir, 0, 1, false, &mut seen, &mut apps);
     }
     for entry in load_custom_entries() {
         let key = entry.name.to_lowercase();
@@ -301,23 +459,61 @@ pub fn scan_apps() -> Vec<AppEntry> {
             apps.push(entry);
         }
     }
-    if let Some(mdf_dir) = mydockfinder_launchpad_dir() {
-        scan_level(&mdf_dir, 0, &mut seen, &mut apps);
-    }
 
-    if apps.is_empty() {
-        let mut roots = Vec::new();
-        if let Some(p) = std::env::var_os("APPDATA") {
-            roots.push(PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
-        }
-        if let Some(p) = std::env::var_os("ProgramData") {
-            roots.push(PathBuf::from(p).join("Microsoft\\Windows\\Start Menu\\Programs"));
-        }
-        for root in roots {
-            scan_level(&root, 0, &mut seen, &mut apps);
+    if sync_mydockfinder {
+        if let Some(mdf_dir) = mydockfinder_launchpad_dir() {
+            let before = apps.len();
+            scan_level(&mdf_dir, 0, 1, false, &mut seen, &mut apps);
+            if apps.len() > before || !apps.is_empty() {
+                apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                return apps;
+            }
         }
     }
 
+    match source_mode {
+        "custom" => {}
+        "all" => {
+            for root in desktop_roots() {
+                scan_level(&root, 0, 0, true, &mut seen, &mut apps);
+            }
+            for root in start_menu_roots() {
+                scan_level(&root, 0, 2, true, &mut seen, &mut apps);
+            }
+        }
+        _ => {
+            // "desktop" smart default: scan user & public desktop; supplement with Start Menu if sparse.
+            for root in desktop_roots() {
+                scan_level(&root, 0, 0, true, &mut seen, &mut apps);
+            }
+            if apps.len() < 4 {
+                for root in start_menu_roots() {
+                    scan_level(&root, 0, 2, true, &mut seen, &mut apps);
+                }
+            }
+        }
+    }
+
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+/// Prefer MyDockFinder's launchpad folder + user-dragged MoonIsle shortcuts;
+/// fall back to smart Desktop / Start Menu scanning when no Dock launchpad is present.
+pub fn scan_apps() -> Vec<AppEntry> {
+    scan_apps_with_options("desktop", true)
+}
+
+/// Scans installed Windows shortcuts from Desktop and Start Menu for the built-in App Picker.
+pub fn scan_installed_catalog() -> Vec<AppEntry> {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    for root in desktop_roots() {
+        scan_level(&root, 0, 0, true, &mut seen, &mut apps);
+    }
+    for root in start_menu_roots() {
+        scan_level(&root, 0, 2, true, &mut seen, &mut apps);
+    }
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
 }
@@ -345,14 +541,27 @@ mod tests {
     }
 }
 
-fn scan_level(dir: &Path, depth: usize, seen: &mut HashSet<String>, apps: &mut Vec<AppEntry>) {
+fn scan_level(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    filter_noise: bool,
+    seen: &mut HashSet<String>,
+    apps: &mut Vec<AppEntry>,
+) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && depth == 0 { scan_level(&path, 1, seen, apps); continue; }
+        if path.is_dir() {
+            if depth < max_depth {
+                scan_level(&path, depth + 1, max_depth, filter_noise, seen, apps);
+            }
+            continue;
+        }
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else { continue };
         if !["lnk", "url", "exe"].iter().any(|e| ext.eq_ignore_ascii_case(e)) { continue; }
         let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
+        if filter_noise && is_noise_shortcut_name(&name) { continue; }
         let key = name.to_lowercase();
         if seen.insert(key) { apps.push(AppEntry { name, path: path.to_string_lossy().into_owned() }); }
     }

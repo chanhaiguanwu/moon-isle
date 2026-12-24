@@ -1,7 +1,8 @@
 use crate::icons::IconBitmap;
+use crate::lyrics::{self, LyricLine};
 use crate::util::to_wide;
 use crate::wallpapers::extract_wallpaper_thumb_bgra;
-use crate::winhttp::{http_get_bytes, http_get_with_headers};
+use crate::winhttp::http_get_bytes;
 use chrono::{Local, NaiveDateTime};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use moonisle_core::state::{LyricWordSpan, MediaState};
@@ -12,17 +13,28 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::PCWSTR;
-use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+use windows::Media::MediaPlaybackType;
+use windows::Storage::Streams::DataReader;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
+use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, GetModuleBaseNameW, LIST_MODULES_64BIT,
+};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE,
     VK_MEDIA_PREV_TRACK,
 };
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
 const BODIAN_LOG_DIR: &str = r"cn.wenyu.bodian\bodian_pc\bdlog";
 const BODIAN_LOG_TAIL: u64 = 8 * 1024 * 1024;
@@ -30,6 +42,347 @@ const BODIAN_LOG_GAP: u64 = 4 * 1024 * 1024;
 const BODIAN_INFO_PREFIX: &str = "歌曲的完整参数信息:{";
 const BODIAN_TITLE: &str = "波点音乐";
 const BODIAN_START_LATENCY_SEC: f64 = 0.35;
+const MP_NOPTS_BITS: u64 = 0xc3e0_0000_0000_0000;
+const BODIAN_FALLBACK_SINGLETON_RVA: usize = 0xA180;
+const BODIAN_FALLBACK_LIST_HEAD_OFF: usize = 0x98;
+const BODIAN_FALLBACK_MPCTX_OFF: usize = 0x48;
+
+fn decode_mpv_time_pos(
+    init_flag: u8,
+    demuxer: u64,
+    play_dir: i32,
+    pts: f64,
+    fallback_pts: f64,
+    dur_sec: f64,
+) -> Option<f64> {
+    if init_flag == 0 || demuxer <= 0x10000 || (play_dir != 1 && play_dir != -1) {
+        return None;
+    }
+    let pos = if pts.to_bits() != MP_NOPTS_BITS {
+        (play_dir as f64) * pts
+    } else if fallback_pts.to_bits() != MP_NOPTS_BITS {
+        fallback_pts
+    } else {
+        return None;
+    };
+    if pos.is_finite() && pos >= 0.0 && (dur_sec <= 0.0 || pos <= dur_sec + 5.0) {
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+struct BodianMpvReader {
+    pid: u32,
+    hproc: Option<HANDLE>,
+    mk_base: usize,
+    singleton_rva: usize,
+    list_head_off: usize,
+    mpctx_off: usize,
+    last_attach_try: Option<Instant>,
+}
+
+impl Default for BodianMpvReader {
+    fn default() -> Self {
+        Self {
+            pid: 0,
+            hproc: None,
+            mk_base: 0,
+            singleton_rva: BODIAN_FALLBACK_SINGLETON_RVA,
+            list_head_off: BODIAN_FALLBACK_LIST_HEAD_OFF,
+            mpctx_off: BODIAN_FALLBACK_MPCTX_OFF,
+            last_attach_try: None,
+        }
+    }
+}
+
+impl Drop for BodianMpvReader {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl BodianMpvReader {
+    fn close(&mut self) {
+        if let Some(h) = self.hproc.take() {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        self.pid = 0;
+        self.mk_base = 0;
+    }
+
+    fn read_bytes(hproc: HANDLE, addr: usize, buf: &mut [u8]) -> bool {
+        if addr < 0x10000 || buf.is_empty() {
+            return false;
+        }
+        let mut read = 0usize;
+        unsafe {
+            ReadProcessMemory(
+                hproc,
+                addr as *const std::ffi::c_void,
+                buf.as_mut_ptr() as *mut std::ffi::c_void,
+                buf.len(),
+                Some(&mut read),
+            )
+            .is_ok()
+                && read == buf.len()
+        }
+    }
+
+    fn read_u64(hproc: HANDLE, addr: usize) -> Option<u64> {
+        let mut b = [0u8; 8];
+        Self::read_bytes(hproc, addr, &mut b).then(|| u64::from_le_bytes(b))
+    }
+
+    fn read_u32(hproc: HANDLE, addr: usize) -> Option<u32> {
+        let mut b = [0u8; 4];
+        Self::read_bytes(hproc, addr, &mut b).then(|| u32::from_le_bytes(b))
+    }
+
+    fn read_u16(hproc: HANDLE, addr: usize) -> Option<u16> {
+        let mut b = [0u8; 2];
+        Self::read_bytes(hproc, addr, &mut b).then(|| u16::from_le_bytes(b))
+    }
+
+    fn read_u8(hproc: HANDLE, addr: usize) -> Option<u8> {
+        let mut b = [0u8; 1];
+        Self::read_bytes(hproc, addr, &mut b).then_some(b[0])
+    }
+
+    fn read_i32(hproc: HANDLE, addr: usize) -> Option<i32> {
+        let mut b = [0u8; 4];
+        Self::read_bytes(hproc, addr, &mut b).then(|| i32::from_le_bytes(b))
+    }
+
+    fn read_f64(hproc: HANDLE, addr: usize) -> Option<f64> {
+        let mut b = [0u8; 8];
+        Self::read_bytes(hproc, addr, &mut b).then(|| f64::from_le_bytes(b))
+    }
+
+    fn read_cstr(hproc: HANDLE, addr: usize, max_len: usize) -> Option<String> {
+        let mut buf = vec![0u8; max_len];
+        if !Self::read_bytes(hproc, addr, &mut buf) {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8(buf[..end].to_vec()).ok()
+    }
+
+    fn find_export_rva(hproc: HANDLE, base: usize, target: &str) -> Option<usize> {
+        let mut dos = [0u8; 64];
+        if !Self::read_bytes(hproc, base, &mut dos) || &dos[0..2] != b"MZ" {
+            return None;
+        }
+        let e_lfanew = u32::from_le_bytes(dos[0x3C..0x40].try_into().ok()?) as usize;
+        let mut pe = [0u8; 0x90];
+        if !Self::read_bytes(hproc, base + e_lfanew, &mut pe) || &pe[0..4] != b"PE\0\0" {
+            return None;
+        }
+        let magic = u16::from_le_bytes(pe[0x18..0x1A].try_into().ok()?);
+        if magic != 0x020B {
+            return None;
+        }
+        let exp_rva = u32::from_le_bytes(pe[0x88..0x8C].try_into().ok()?) as usize;
+        if exp_rva == 0 {
+            return None;
+        }
+        let num_names = Self::read_u32(hproc, base + exp_rva + 0x18)? as usize;
+        if num_names == 0 || num_names > 4096 {
+            return None;
+        }
+        let addr_funcs = base + Self::read_u32(hproc, base + exp_rva + 0x1C)? as usize;
+        let addr_names = base + Self::read_u32(hproc, base + exp_rva + 0x20)? as usize;
+        let addr_ords = base + Self::read_u32(hproc, base + exp_rva + 0x24)? as usize;
+        for i in 0..num_names {
+            let name_rva = Self::read_u32(hproc, addr_names + i * 4)? as usize;
+            if let Some(name) = Self::read_cstr(hproc, base + name_rva, target.len() + 1) {
+                if name == target {
+                    let ord = Self::read_u16(hproc, addr_ords + i * 2)? as usize;
+                    let fn_rva = Self::read_u32(hproc, addr_funcs + ord * 4)? as usize;
+                    return Some(fn_rva);
+                }
+            }
+        }
+        None
+    }
+
+    fn attach(&mut self, pid: u32) -> bool {
+        if self.pid == pid && self.hproc.is_some() && self.mk_base != 0 {
+            return true;
+        }
+        if let Some(last) = self.last_attach_try {
+            if self.pid == pid && last.elapsed() < std::time::Duration::from_secs(2) {
+                return false;
+            }
+        }
+        self.close();
+        self.pid = pid;
+        self.last_attach_try = Some(Instant::now());
+
+        let Ok(hproc) = (unsafe {
+            OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid)
+        }) else {
+            return false;
+        };
+
+        let mut mods = [HMODULE::default(); 512];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            EnumProcessModulesEx(
+                hproc,
+                mods.as_mut_ptr(),
+                (mods.len() * std::mem::size_of::<HMODULE>()) as u32,
+                &mut needed,
+                LIST_MODULES_64BIT,
+            )
+            .is_ok()
+        };
+        if !ok {
+            unsafe {
+                let _ = CloseHandle(hproc);
+            }
+            return false;
+        }
+        let count = (needed as usize / std::mem::size_of::<HMODULE>()).min(mods.len());
+        let mut mk_base = 0usize;
+        let mut mpv_base = 0usize;
+        let mut name_buf = [0u16; 260];
+        for &m in &mods[..count] {
+            let len = unsafe { GetModuleBaseNameW(hproc, Some(m), &mut name_buf) } as usize;
+            if len == 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..len]).to_ascii_lowercase();
+            if name == "media_kit_native_event_loop.dll" {
+                mk_base = m.0 as usize;
+            } else if name == "libmpv-2.dll" {
+                mpv_base = m.0 as usize;
+            }
+            if mk_base != 0 && mpv_base != 0 {
+                break;
+            }
+        }
+        if mk_base == 0 {
+            unsafe {
+                let _ = CloseHandle(hproc);
+            }
+            return false;
+        }
+
+        let mut singleton_rva = BODIAN_FALLBACK_SINGLETON_RVA;
+        let mut list_head_off = BODIAN_FALLBACK_LIST_HEAD_OFF;
+        if let Some(init_rva) =
+            Self::find_export_rva(hproc, mk_base, "MediaKitEventLoopHandlerInitialize")
+        {
+            let mut init_code = [0u8; 0x80];
+            if Self::read_bytes(hproc, mk_base + init_rva, &mut init_code) {
+                for i in 0..init_code.len().saturating_sub(5) {
+                    if init_code[i] == 0xE8 {
+                        let rel = i32::from_le_bytes(
+                            init_code[i + 1..i + 5].try_into().unwrap_or([0; 4]),
+                        );
+                        let target = (init_rva + i + 5).wrapping_add(rel as isize as usize);
+                        let mut gi_code = [0u8; 0x40];
+                        if Self::read_bytes(hproc, mk_base + target, &mut gi_code) {
+                            for j in 0..gi_code.len().saturating_sub(7) {
+                                if gi_code[j..j + 3] == [0x48, 0x8D, 0x05] {
+                                    let disp = i32::from_le_bytes(
+                                        gi_code[j + 3..j + 7].try_into().unwrap_or([0; 4]),
+                                    );
+                                    let rva = (target + j + 7).wrapping_add(disp as isize as usize);
+                                    if rva > 0x1000 && rva < 0x100_0000 {
+                                        singleton_rva = rva;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                for i in 0..init_code.len().saturating_sub(7) {
+                    if init_code[i..i + 3] == [0x49, 0x8B, 0xBE] {
+                        let disp = u32::from_le_bytes(
+                            init_code[i + 3..i + 7].try_into().unwrap_or([0; 4]),
+                        ) as usize;
+                        if disp >= 0x20 && disp <= 0x400 {
+                            list_head_off = disp;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut mpctx_off = BODIAN_FALLBACK_MPCTX_OFF;
+        if mpv_base != 0 {
+            if let Some(get_prop_rva) = Self::find_export_rva(hproc, mpv_base, "mpv_get_property") {
+                let mut gp_code = [0u8; 0x40];
+                if Self::read_bytes(hproc, mpv_base + get_prop_rva, &mut gp_code) {
+                    for i in 0..gp_code.len().saturating_sub(4) {
+                        if gp_code[i..i + 3] == [0x48, 0x8B, 0x41] {
+                            let disp = gp_code[i + 3] as usize;
+                            if disp >= 0x10 && disp <= 0x100 {
+                                mpctx_off = disp;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.hproc = Some(hproc);
+        self.mk_base = mk_base;
+        self.singleton_rva = singleton_rva;
+        self.list_head_off = list_head_off;
+        self.mpctx_off = mpctx_off;
+        true
+    }
+
+    fn read_time_pos(&mut self, pid: u32, dur_sec: f64) -> Option<f64> {
+        if !self.attach(pid) {
+            return None;
+        }
+        let hproc = self.hproc?;
+        let handler = self.mk_base + self.singleton_rva;
+        let Some(head) = Self::read_u64(hproc, handler + self.list_head_off) else {
+            self.close();
+            return None;
+        };
+        if head < 0x10000 {
+            return None;
+        }
+        let mut node = Self::read_u64(hproc, head as usize)?;
+        for _ in 0..16 {
+            if node < 0x10000 || node == head {
+                break;
+            }
+            let mpv_handle = Self::read_u64(hproc, node as usize + 0x10).unwrap_or(0) as usize;
+            if mpv_handle > 0x10000 {
+                let mpctx = Self::read_u64(hproc, mpv_handle + self.mpctx_off).unwrap_or(0) as usize;
+                if mpctx > 0x10000 {
+                    let init_flag = Self::read_u8(hproc, mpctx + 0x140).unwrap_or(0);
+                    let demuxer = Self::read_u64(hproc, mpctx + 0x180).unwrap_or(0);
+                    let play_dir = Self::read_i32(hproc, mpctx + 0x28c).unwrap_or(0);
+                    let pts = Self::read_f64(hproc, mpctx + 0x328)
+                        .unwrap_or(f64::from_bits(MP_NOPTS_BITS));
+                    let fallback_pts = Self::read_f64(hproc, mpctx + 0x318)
+                        .unwrap_or(f64::from_bits(MP_NOPTS_BITS));
+                    if let Some(pos) =
+                        decode_mpv_time_pos(init_flag, demuxer, play_dir, pts, fallback_pts, dur_sec)
+                    {
+                        return Some(pos);
+                    }
+                }
+            }
+            node = Self::read_u64(hproc, node as usize).unwrap_or(0);
+        }
+        None
+    }
+}
 
 #[derive(Clone, Default)]
 struct BodianSong {
@@ -43,6 +396,8 @@ struct BodianSong {
 #[derive(Default)]
 struct BodianMonitor {
     running: bool,
+    pid: Option<u32>,
+    mpv_reader: BodianMpvReader,
     path: Option<PathBuf>,
     offset: u64,
     pending: Vec<u8>,
@@ -61,8 +416,10 @@ impl BodianMonitor {
     }
 
     fn refresh(&mut self) {
-        self.running = bodian_window_exists();
+        self.pid = bodian_window_pid();
+        self.running = self.pid.is_some();
         if !self.running {
+            self.mpv_reader.close();
             return;
         }
         let Some(dir) = bodian_log_dir() else {
@@ -274,7 +631,20 @@ impl BodianMonitor {
         }
     }
 
-    fn position(&self, now: NaiveDateTime) -> f64 {
+    fn position(&mut self, now: NaiveDateTime) -> f64 {
+        let dur_sec = self.song.as_ref().map(|s| s.dur_sec).unwrap_or(0.0);
+        if let Some(pid) = self.pid {
+            if let Some(live) = self.mpv_reader.read_time_pos(pid, dur_sec) {
+                let clamped = if dur_sec > 0.0 {
+                    live.clamp(0.0, dur_sec)
+                } else {
+                    live.max(0.0)
+                };
+                self.played_secs = clamped + BODIAN_START_LATENCY_SEC;
+                self.play_started = self.playing.then_some(now);
+                return clamped;
+            }
+        }
         let mut pos = self.played_secs;
         if self.playing {
             if let Some(start) = self.play_started {
@@ -283,10 +653,8 @@ impl BodianMonitor {
             }
         }
         pos = (pos - BODIAN_START_LATENCY_SEC).max(0.0);
-        if let Some(song) = &self.song {
-            if song.dur_sec > 0.0 {
-                pos = pos.min(song.dur_sec);
-            }
+        if dur_sec > 0.0 {
+            pos = pos.min(dur_sec);
         }
         pos.max(0.0)
     }
@@ -297,13 +665,6 @@ enum SourceKind {
     None,
     Smtc,
     Bodian,
-}
-
-#[derive(Clone, Default)]
-struct LyricLine {
-    start: f64,
-    text: String,
-    words: Vec<LyricWordSpan>,
 }
 
 struct SmtcAnchor {
@@ -321,6 +682,10 @@ pub struct MediaMonitor {
     lyric_lines: Arc<Vec<LyricLine>>,
     lyric_tx: Sender<(String, Arc<Vec<LyricLine>>)>,
     lyric_rx: Receiver<(String, Arc<Vec<LyricLine>>)>,
+    cover_fallback_key: String,
+    cover_fallback_url: Option<String>,
+    cover_fallback_tx: Sender<(String, Option<String>)>,
+    cover_fallback_rx: Receiver<(String, Option<String>)>,
     lyric_offset_ms: Arc<AtomicI32>,
 }
 
@@ -331,6 +696,7 @@ impl MediaMonitor {
 
     pub fn with_offset(lyric_offset_ms: Arc<AtomicI32>) -> Self {
         let (lyric_tx, lyric_rx) = unbounded();
+        let (cover_fallback_tx, cover_fallback_rx) = unbounded();
         Self {
             bodian: BodianMonitor::default(),
             last_source: SourceKind::None,
@@ -339,6 +705,10 @@ impl MediaMonitor {
             lyric_lines: Arc::new(Vec::new()),
             lyric_tx,
             lyric_rx,
+            cover_fallback_key: String::new(),
+            cover_fallback_url: None,
+            cover_fallback_tx,
+            cover_fallback_rx,
             lyric_offset_ms,
         }
     }
@@ -362,8 +732,9 @@ impl MediaMonitor {
         let mut rid: Option<String> = None;
         let mut state = if use_bodian {
             self.last_source = SourceKind::Bodian;
+            let now = Local::now().naive_local();
+            let pos_sec = self.bodian.position(now);
             if let Some(song) = &self.bodian.song {
-                let now = Local::now().naive_local();
                 if !song.id.is_empty() {
                     rid = Some(song.id.clone());
                 }
@@ -372,8 +743,10 @@ impl MediaMonitor {
                     playing: self.bodian.playing,
                     title: song.title.clone(),
                     artist: song.artist.clone(),
+                    album: String::new(),
                     app_name: BODIAN_TITLE.into(),
-                    pos_sec: self.bodian.position(now),
+                    source_id: "bodian_pc.exe".into(),
+                    pos_sec,
                     dur_sec: song.dur_sec,
                     audio_only: true,
                     lyric_cur: String::new(),
@@ -402,16 +775,25 @@ impl MediaMonitor {
                 self.lyric_lines = lines;
             }
         }
+        while let Ok((key, url)) = self.cover_fallback_rx.try_recv() {
+            if key == self.cover_fallback_key {
+                self.cover_fallback_url = url;
+            }
+        }
 
+        let is_video = is_obvious_video(&state.source_id, &state.title, &state.album);
         let lyric_key = if state.active && !state.title.is_empty() {
             if self.last_source == SourceKind::Smtc {
                 let smtc_key = format!("smtc:{}|{}", state.title, state.artist);
                 state.pos_sec =
                     self.smooth_smtc_pos(state.pos_sec, state.playing, state.dur_sec, &smtc_key);
             }
-            match &rid {
-                Some(r) => format!("rid:{r}"),
-                None => String::new(),
+            if is_video {
+                String::new()
+            } else if let Some(r) = &rid {
+                format!("rid:{r}")
+            } else {
+                format!("smtc:{}|{}|{}", state.source_id, state.title, state.artist)
             }
         } else {
             String::new()
@@ -423,17 +805,51 @@ impl MediaMonitor {
             if !lyric_key.is_empty() {
                 let title = state.title.clone();
                 let artist = state.artist.clone();
+                let source_id = state.source_id.clone();
+                let dur = state.dur_sec;
                 let tx = self.lyric_tx.clone();
                 let key = lyric_key.clone();
-                let rid = rid.clone();
+                let rid_owned = rid.clone();
                 std::thread::Builder::new()
-                    .name("macdesk-lyric".into())
+                    .name("moonisle-lyric".into())
                     .spawn(move || {
-                        let lines = fetch_lyrics(rid.as_deref(), &title, &artist);
+                        let lines = lyrics::fetch_lyrics_multi(
+                            &source_id,
+                            rid_owned.as_deref(),
+                            &title,
+                            &artist,
+                            dur,
+                        );
                         let _ = tx.send((key, Arc::new(lines)));
                     })
                     .ok();
             }
+        }
+
+        // Cover fallback: if SMTC session provides no cover thumbnail for music, search online once per track.
+        if state.active && !is_video && state.cover_url.is_empty() && !state.artist.is_empty() {
+            let ckey = format!("{}|{}", state.title, state.artist);
+            if ckey != self.cover_fallback_key {
+                self.cover_fallback_key = ckey.clone();
+                self.cover_fallback_url = None;
+                let title = state.title.clone();
+                let artist = state.artist.clone();
+                let dur = state.dur_sec;
+                let tx = self.cover_fallback_tx.clone();
+                std::thread::Builder::new()
+                    .name("moonisle-cover-find".into())
+                    .spawn(move || {
+                        let found = lyrics::search_cover_url(&title, &artist, dur);
+                        let _ = tx.send((ckey, found));
+                    })
+                    .ok();
+            }
+            if let Some(ref url) = self.cover_fallback_url {
+                state.cover_url = url.clone();
+            }
+        } else if !state.cover_url.is_empty() {
+            self.cover_fallback_key.clear();
+            self.cover_fallback_url = None;
         }
 
         let offset_sec = self.lyric_offset_ms.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -537,7 +953,17 @@ fn lyric_snapshot(
 /// a crisp cover bitmap and a softly blurred full-bleed backdrop bitmap.
 pub fn fetch_cover_pair(url: &str) -> Option<(IconBitmap, IconBitmap, f32, [u8; 3])> {
     let url = url.trim();
-    if url.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+    if url.is_empty() {
+        return None;
+    }
+    if let Some(local_path) = url.strip_prefix("file://") {
+        let sharp = extract_wallpaper_thumb_bgra(local_path, 160, 160)?;
+        let luma = compute_bgra_luma(&sharp);
+        let accent = compute_bgra_accent(&sharp);
+        let blurred = box_blur_bgra(&sharp, 7, 3);
+        return Some((sharp, blurred, luma, accent));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
     let mut candidates = vec![url.to_string()];
@@ -735,328 +1161,6 @@ fn box_blur_bgra(src: &IconBitmap, radius: usize, passes: usize) -> IconBitmap {
     }
 }
 
-const BODIAN_LYRIC_DIR: &str = r"cn.wenyu.bodian\bodian_pc\cache\lyric";
-const BODIAN_LYRIC_KEY: [u32; 12] = [
-    0x42, 0x44, 0x31, 0x42, 0x59, 0x44, 0x48, 0x37, 0x39, 0x6E, 0x58, 0x5A,
-];
-
-fn fetch_lyrics(rid: Option<&str>, title: &str, artist: &str) -> Vec<LyricLine> {
-    let Some(rid) = rid.map(str::trim).filter(|r| !r.is_empty()) else {
-        return Vec::new();
-    };
-    if let Some(text) = read_cached_lyric(rid) {
-        let lines = parse_lrc(&text);
-        if !lines.is_empty() {
-            return lines;
-        }
-    }
-    fetch_lyrics_remote(rid, title.trim(), artist.trim())
-}
-
-fn read_cached_lyric(rid: &str) -> Option<String> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let path = PathBuf::from(base)
-        .join(BODIAN_LYRIC_DIR)
-        .join(format!("{rid}.lrc"));
-    let bytes = fs::read(path).ok()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let encrypted = String::from_utf8_lossy(&bytes);
-    let mut out = String::with_capacity(encrypted.len());
-    for (i, ch) in encrypted.chars().enumerate() {
-        let code = ch as u32 ^ BODIAN_LYRIC_KEY[i % BODIAN_LYRIC_KEY.len()];
-        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
-    }
-    Some(out)
-}
-
-fn fetch_lyrics_remote(rid: &str, title: &str, artist: &str) -> Vec<LyricLine> {
-    let payload = format!(
-        "type=lyric&req=2&lrcx=1&rid={rid}&songname={}&artist={}&corp=kuwo&fromchannel=bodian",
-        url_encode(title),
-        url_encode(artist)
-    );
-    let url = format!(
-        "http://mlyric.kuwo.cn/mobi.s?f=bodian&q={}",
-        base64_encode(payload.as_bytes())
-    );
-    let Ok(body) = http_get_with_headers(&url, "", 6000) else {
-        return Vec::new();
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) else {
-        return Vec::new();
-    };
-    let content = json
-        .get("data")
-        .and_then(|d| d.get("content"))
-        .and_then(|c| c.as_str())
-        .unwrap_or("");
-    if content.is_empty() {
-        return Vec::new();
-    }
-    let text = match base64_decode(content) {
-        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        None => content.to_string(),
-    };
-    parse_lrc(&text)
-}
-
-fn parse_lrc(text: &str) -> Vec<LyricLine> {
-    let mut lines = Vec::new();
-    let mut offset_sec: f64 = 0.0;
-    let mut kuwo_key: Option<(i64, i64)> = None;
-
-    for raw in text.lines() {
-        let raw = raw.trim_end_matches('\r').trim();
-        if raw.is_empty() {
-            continue;
-        }
-        if let Some(rest) = raw
-            .strip_prefix("[kuwo:")
-            .or_else(|| raw.strip_prefix("[KUWO:"))
-        {
-            if let Some(end) = rest.find(']') {
-                let code = rest[..end].trim();
-                if let Ok(k) = i64::from_str_radix(code, 8) {
-                    let k1 = k / 10;
-                    let k2 = k % 10;
-                    if k1 > 0 && k2 > 0 {
-                        kuwo_key = Some((k1, k2));
-                    }
-                }
-            }
-            continue;
-        }
-        if let Some(rest) = raw
-            .strip_prefix("[offset:")
-            .or_else(|| raw.strip_prefix("[OFFSET:"))
-        {
-            if let Some(end) = rest.find(']') {
-                if let Ok(ms) = rest[..end].trim().parse::<f64>() {
-                    offset_sec = ms / 1000.0;
-                }
-            }
-            continue;
-        }
-        let mut stamps = Vec::new();
-        let mut rest = raw;
-        loop {
-            let Some(tag_rest) = rest.strip_prefix('[') else {
-                break;
-            };
-            let Some(end) = tag_rest.find(']') else {
-                break;
-            };
-            let Some(secs) = parse_lrc_stamp(&tag_rest[..end]) else {
-                break;
-            };
-            stamps.push(secs);
-            rest = tag_rest[end + 1..].trim_start();
-        }
-        if stamps.is_empty() {
-            continue;
-        }
-        let rel_words = parse_word_spans(rest, kuwo_key);
-        let text_part = if !rel_words.is_empty() {
-            rel_words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<String>()
-                .trim()
-                .to_string()
-        } else {
-            strip_word_tags(rest).trim().to_string()
-        };
-        if text_part.is_empty() {
-            continue;
-        }
-        for start in stamps {
-            let line_start = (start - offset_sec).max(0.0);
-            let words = rel_words
-                .iter()
-                .map(|w| LyricWordSpan {
-                    text: w.text.clone(),
-                    start_sec: (line_start + w.start_sec).max(0.0),
-                    dur_sec: w.dur_sec,
-                })
-                .collect();
-            lines.push(LyricLine {
-                start: line_start,
-                text: text_part.clone(),
-                words,
-            });
-        }
-    }
-    lines.sort_by(|a, b| {
-        a.start
-            .partial_cmp(&b.start)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    lines
-}
-
-/// Parses Kuwo/Bodian `<a,b>text` word timings using `[kuwo:octal]` key `(k1, k2)`,
-/// returning spans whose `start_sec` is relative to the line start.
-fn parse_word_spans(body: &str, kuwo_key: Option<(i64, i64)>) -> Vec<LyricWordSpan> {
-    if !body.contains('<') {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut rest = body;
-    while let Some(open) = rest.find('<') {
-        let after_open = &rest[open + 1..];
-        let Some(close) = after_open.find('>') else {
-            break;
-        };
-        let tag = &after_open[..close];
-        let after_close = &after_open[close + 1..];
-        let next_open = after_close.find('<').unwrap_or(after_close.len());
-        let word_text = &after_close[..next_open];
-        rest = &after_close[next_open..];
-
-        if word_text.is_empty() {
-            continue;
-        }
-        let mut parts = tag.split(',');
-        let Some(a) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
-            continue;
-        };
-        let Some(b) = parts.next().and_then(|s| s.trim().parse::<i64>().ok()) else {
-            continue;
-        };
-
-        let (offset_ms, dur_ms) = if let Some((k1, k2)) = kuwo_key {
-            let off = (a + b) as f64 / (2.0 * k1 as f64);
-            let dur = (a - b) as f64 / (2.0 * k2 as f64);
-            (off, dur)
-        } else if a >= 0 && b > 0 {
-            (a as f64, b as f64)
-        } else {
-            continue;
-        };
-
-        if !offset_ms.is_finite() || !dur_ms.is_finite() {
-            continue;
-        }
-        let dur_sec = if word_text.trim().is_empty() && dur_ms <= 0.0 {
-            0.0
-        } else {
-            (dur_ms / 1000.0).clamp(0.04, 15.0)
-        };
-        out.push(LyricWordSpan {
-            text: word_text.to_string(),
-            start_sec: (offset_ms / 1000.0).max(0.0),
-            dur_sec,
-        });
-    }
-    out
-}
-
-fn parse_lrc_stamp(tag: &str) -> Option<f64> {
-    let (mins, rest) = tag.split_once(':')?;
-    let mins: f64 = mins.trim().parse().ok()?;
-    let rest = rest.trim();
-    let (secs, frac) = match rest.split_once('.') {
-        Some((s, f)) => (s, f),
-        None => (rest, ""),
-    };
-    let secs: f64 = secs.trim().parse().ok()?;
-    let frac = frac.trim();
-    let frac_val = if frac.is_empty() {
-        0.0
-    } else {
-        let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            0.0
-        } else {
-            let base = 10f64.powi(digits.len() as i32);
-            digits.parse::<f64>().ok()? / base
-        }
-    };
-    Some(mins * 60.0 + secs + frac_val)
-}
-
-fn strip_word_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for ch in text.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            c if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn url_encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() * 3);
-    for &b in text.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => {
-                out.push('%');
-                out.push_str(&format!("{b:02X}"));
-            }
-        }
-    }
-    out
-}
-
-const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn base64_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_CHARS[(n >> 18) as usize & 63] as char);
-        out.push(B64_CHARS[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            B64_CHARS[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_CHARS[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for c in text.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return None,
-        } as u32;
-        buf = (buf << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1u32 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 fn decode_log_line(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
@@ -1087,6 +1191,96 @@ fn decode_gbk(bytes: &[u8]) -> String {
     }
 }
 
+fn friendly_app_name(source_id: &str) -> String {
+    let lower = source_id.to_ascii_lowercase();
+    if lower.contains("cloudmusic") {
+        "网易云音乐".into()
+    } else if lower.contains("qqmusic") {
+        "QQ 音乐".into()
+    } else if lower.contains("kugou") {
+        "酷狗音乐".into()
+    } else if lower.contains("kwmusic") {
+        "酷我音乐".into()
+    } else if lower.contains("sodamusic") || source_id.contains("汽水音乐") {
+        "汽水音乐".into()
+    } else if lower.contains("bodian") {
+        BODIAN_TITLE.into()
+    } else if lower.contains("spotify") {
+        "Spotify".into()
+    } else if lower.contains("applemusic") {
+        "Apple Music".into()
+    } else if lower.contains("lx-music") {
+        "洛雪音乐".into()
+    } else if lower.contains("msedge") {
+        "Edge".into()
+    } else if lower.contains("chrome") {
+        "Chrome".into()
+    } else if lower.contains("firefox") {
+        "Firefox".into()
+    } else {
+        source_id.to_string()
+    }
+}
+
+fn is_obvious_video(source_id: &str, title: &str, album: &str) -> bool {
+    let t = title.to_lowercase();
+    if [" - 抖音", " - youtube", "_哔哩哔哩_bilibili", " - 哔哩哔哩"]
+        .iter()
+        .any(|s| t.ends_with(s))
+    {
+        return true;
+    }
+    let s = source_id.to_ascii_lowercase();
+    if ["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"]
+        .iter()
+        .any(|b| s.contains(b))
+    {
+        let a = album.trim().to_lowercase();
+        if ["youtube", "bilibili", "抖音", "哔哩哔哩"].contains(&a.as_str()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn save_smtc_thumbnail(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+    key: &str,
+) -> Option<String> {
+    let thumb = props.Thumbnail().ok()?;
+    let stream = thumb.OpenReadAsync().ok()?.join().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > 6 * 1024 * 1024 {
+        return None;
+    }
+    let input = stream.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&input).ok()?;
+    let loaded = reader.LoadAsync(size as u32).ok()?.join().ok()?;
+    if loaded != size as u32 {
+        return None;
+    }
+    let mut bytes = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+
+    let ext = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+        "png"
+    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "jpg"
+    };
+    let hash = key.bytes().fold(14695981039346656037u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(1099511628211)
+    });
+    let dir = std::env::temp_dir().join("moonisle-cover-cache");
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(format!("smtc-{hash:016x}.{ext}"));
+    if !path.exists() {
+        fs::write(&path, &bytes).ok()?;
+    }
+    Some(format!("file://{}", path.to_string_lossy()))
+}
+
 fn query_smtc_state() -> MediaState {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return MediaState::default();
@@ -1094,6 +1288,36 @@ fn query_smtc_state() -> MediaState {
     let Ok(mgr) = op.join() else {
         return MediaState::default();
     };
+    // Prefer a playing music session across all registered SMTC sessions (multi-platform adaptation).
+    let mut best: Option<(u8, MediaState)> = None;
+    if let Ok(sessions) = mgr.GetSessions() {
+        if let Ok(count) = sessions.Size() {
+            for i in 0..count {
+                if let Ok(sess) = sessions.GetAt(i) {
+                    let st = read_smtc_state(&sess);
+                    if !st.active {
+                        continue;
+                    }
+                    let is_vid = is_obvious_video(&st.source_id, &st.title, &st.album);
+                    let score = match (st.playing, !is_vid) {
+                        (true, true) => 4,
+                        (true, false) => 3,
+                        (false, true) => 2,
+                        (false, false) => 1,
+                    };
+                    if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                        best = Some((score, st));
+                    }
+                    if score == 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, st)) = best {
+        return st;
+    }
     let Ok(session) = mgr.GetCurrentSession() else {
         return MediaState::default();
     };
@@ -1101,36 +1325,69 @@ fn query_smtc_state() -> MediaState {
 }
 
 fn read_smtc_state(session: &GlobalSystemMediaTransportControlsSession) -> MediaState {
-    let app_name = session
+    let source_id = session
         .SourceAppUserModelId()
         .map(|s| s.to_string())
         .unwrap_or_default();
-    let playing = session
-        .GetPlaybackInfo()
-        .and_then(|p| p.PlaybackStatus())
+    let app_name = friendly_app_name(&source_id);
+    let playback_info = session.GetPlaybackInfo().ok();
+    let playing = playback_info
+        .as_ref()
+        .and_then(|p| p.PlaybackStatus().ok())
         .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
+    let is_video_type = playback_info
+        .as_ref()
+        .and_then(|p| p.PlaybackType().ok())
+        .and_then(|r| r.Value().ok())
+        .is_some_and(|t| t == MediaPlaybackType::Video);
 
-    let (title, artist) = session
+    let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|o| o.join().ok())
-        .map(|props| {
+        .and_then(|o| o.join().ok());
+    let (title, mut artist, mut album) = props
+        .as_ref()
+        .map(|p| {
             (
-                props.Title().map(|s| s.to_string()).unwrap_or_default(),
-                props.Artist().map(|s| s.to_string()).unwrap_or_default(),
+                p.Title().map(|s| s.to_string()).unwrap_or_default(),
+                p.Artist().map(|s| s.to_string()).unwrap_or_default(),
+                p.AlbumTitle().map(|s| s.to_string()).unwrap_or_default(),
             )
         })
         .unwrap_or_default();
 
-    let (pos_sec, dur_sec) = session
+    // Apple Music Windows combines "Artist — Album" inside the Artist field.
+    if source_id.to_ascii_lowercase().contains("applemusic") {
+        if let Some((singer, record)) = artist.split_once(" — ") {
+            let (singer, record) = (singer.trim().to_string(), record.trim().to_string());
+            if !singer.is_empty() && !record.is_empty() && (album.trim().is_empty() || record == album.trim()) {
+                artist = singer;
+                if album.trim().is_empty() {
+                    album = record;
+                }
+            }
+        }
+    }
+
+    let (mut pos_sec, dur_sec) = session
         .GetTimelineProperties()
         .ok()
         .map(|tl| {
-            let pos = tl
+            let mut pos = tl
                 .Position()
                 .map(|d| d.Duration as f64 / 10_000_000.0)
                 .unwrap_or(0.0);
+            if playing {
+                if let Ok(last_up) = tl.LastUpdatedTime() {
+                    let ft = unsafe { GetSystemTimeAsFileTime() };
+                    let now_ft = ((ft.dwHighDateTime as i64) << 32) | ft.dwLowDateTime as i64;
+                    let lag = (now_ft - last_up.UniversalTime) as f64 / 10_000_000.0;
+                    if (0.0..86_400.0).contains(&lag) {
+                        pos += lag;
+                    }
+                }
+            }
             let end = tl
                 .EndTime()
                 .map(|d| d.Duration as f64 / 10_000_000.0)
@@ -1138,13 +1395,28 @@ fn read_smtc_state(session: &GlobalSystemMediaTransportControlsSession) -> Media
             (pos.max(0.0), end.max(0.0))
         })
         .unwrap_or((0.0, 0.0));
+    if dur_sec > 0.0 {
+        pos_sec = pos_sec.min(dur_sec);
+    }
+
+    let active = !title.is_empty() || playing;
+    let cover_url = if active && !is_video_type && !title.is_empty() {
+        props
+            .as_ref()
+            .and_then(|p| save_smtc_thumbnail(p, &format!("{source_id}|{title}|{artist}")))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     MediaState {
-        active: !title.is_empty() || playing,
+        active,
         playing,
         title,
         artist,
+        album,
         app_name,
+        source_id,
         pos_sec,
         dur_sec,
         audio_only: false,
@@ -1155,7 +1427,7 @@ fn read_smtc_state(session: &GlobalSystemMediaTransportControlsSession) -> Media
         lyric_line_start: 0.0,
         lyric_line_end: 0.0,
         lyric_words: Vec::new(),
-        cover_url: String::new(),
+        cover_url,
         cover_luma: 0.35,
         cover_accent: [0, 0, 0],
     }
@@ -1243,32 +1515,22 @@ fn latest_log(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-fn bodian_window_exists() -> bool {
+fn bodian_window_pid() -> Option<u32> {
     let class = to_wide("BODIAN_FLUTTER_WIN32_WINDOW");
     let title = to_wide(BODIAN_TITLE);
     unsafe {
-        FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()).is_ok()
-            || FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())).is_ok()
+        let hwnd = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null())
+            .or_else(|_| FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())))
+            .ok()?;
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_kuwo_octal_word_timings() {
-        let sample = "[kuwo:114]\n[00:17.872]<1050,-1050>石<2191,259>板<3342,1362>桥\n";
-        let lines = parse_lrc(sample);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "石板桥");
-        assert_eq!(lines[0].words.len(), 3);
-        assert!((lines[0].words[0].start_sec - 17.872).abs() < 1e-3);
-        assert!((lines[0].words[0].dur_sec - 0.175).abs() < 1e-3);
-        assert!((lines[0].words[1].start_sec - (17.872 + 0.175)).abs() < 1e-3);
-        assert!((lines[0].words[1].dur_sec - 0.161).abs() < 1e-3);
-        assert!((lines[0].words[2].start_sec - (17.872 + 0.336)).abs() < 1e-3);
-    }
 
     #[test]
     fn extracts_bright_accent_from_dark_cover() {
@@ -1286,5 +1548,23 @@ mod tests {
         assert!(r > g && g >= b);
         let max_ch = r.max(g).max(b);
         assert!(max_ch >= 170, "expected brightened accent, got [{r},{g},{b}]");
+    }
+
+    #[test]
+    fn decode_mpv_time_pos_validates_fields_and_fallbacks() {
+        let nopts = f64::from_bits(MP_NOPTS_BITS);
+        assert_eq!(
+            decode_mpv_time_pos(1, 0x20000, 1, 42.5, 10.0, 200.0),
+            Some(42.5)
+        );
+        assert_eq!(
+            decode_mpv_time_pos(1, 0x20000, 1, nopts, 15.25, 200.0),
+            Some(15.25)
+        );
+        assert_eq!(decode_mpv_time_pos(1, 0x20000, 1, nopts, nopts, 200.0), None);
+        assert_eq!(decode_mpv_time_pos(0, 0x20000, 1, 12.0, 0.0, 200.0), None);
+        assert_eq!(decode_mpv_time_pos(1, 0x100, 1, 12.0, 0.0, 200.0), None);
+        assert_eq!(decode_mpv_time_pos(1, 0x20000, 0, 12.0, 0.0, 200.0), None);
+        assert_eq!(decode_mpv_time_pos(1, 0x20000, 1, 250.0, 0.0, 200.0), None);
     }
 }

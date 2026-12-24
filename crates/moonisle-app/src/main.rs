@@ -20,13 +20,16 @@ use moonisle_win32::traybridge::OwnTrayIcon;
 use moonisle_win32::keyhook::{configure_hook_flags, spawn_keyboard_hook_thread, HotkeyEvent};
 use moonisle_win32::lan_share::{self, LanCommand, LanEvent};
 use moonisle_win32::util::{set_os_dark_mode, shell_open, to_wide};
+use moonisle_win32::minimize_watch::{start_minimize_watcher, MinimizeEvent};
 use moonisle_win32::windows::{
-    get_cursor_pos, get_primary_monitor_rects, is_any_mouse_button_down, power_action,
-    set_desktop_icons_visible, set_keep_awake, set_night_shift,
+    close_window, focus_window, get_cursor_pos, get_primary_monitor_rects,
+    is_any_mouse_button_down, power_action, set_desktop_icons_visible, set_keep_awake,
+    set_night_shift,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use views::island::DynamicIslandView;
+use views::island::{DynamicIslandView, MinimizedWindowEntry};
+use views::minimize_flight::MinimizeFlightOverlay;
 use views::settings::SettingsView;
 use views::widget_gallery::WidgetGalleryView;
 use views::widgets::WidgetsView;
@@ -54,6 +57,8 @@ const CMD_OPEN_GALLERY: u32 = 1005;
 const CMD_RESET_OFFSET: u32 = 1006;
 const CMD_OPEN_SETTINGS: u32 = 1007;
 const CMD_TOGGLE_LAUNCHPAD: u32 = 1008;
+const CMD_PLACE_NOTCH: u32 = 1009;
+const CMD_LAUNCH_AGENT_CLI: u32 = 1010;
 const CMD_QUIT: u32 = 1099;
 
 fn moonisle_data_dir() -> PathBuf {
@@ -87,6 +92,8 @@ fn show_tray_menu(
     expanded: bool,
     placement: &str,
     widgets_enabled: bool,
+    has_mdf: bool,
+    default_agent_label: Option<&str>,
 ) -> Option<u32> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
@@ -102,10 +109,19 @@ fn show_tray_menu(
             false,
         );
         append(CMD_TOGGLE_LAUNCHPAD, "打开启动台", false);
+        if let Some(label) = default_agent_label {
+            append(CMD_LAUNCH_AGENT_CLI, &format!("打开 {label}"), false);
+        }
         append(CMD_OPEN_SETTINGS, "月屿偏好设置...", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append(CMD_PLACE_TOP, "位置：顶部贴边", placement != "below");
-        append(CMD_PLACE_BELOW, "位置：菜单栏下方", placement == "below");
+        if has_mdf {
+            append(CMD_PLACE_TOP, "位置：顶部贴边", placement != "below" && placement != "notch");
+            append(CMD_PLACE_BELOW, "位置：菜单栏下方", placement == "below");
+            append(CMD_PLACE_NOTCH, "位置：屏幕顶缘", placement == "notch");
+        } else {
+            append(CMD_PLACE_TOP, "位置：顶部悬浮", placement != "notch");
+            append(CMD_PLACE_NOTCH, "位置：屏幕顶缘", placement == "notch");
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         append(CMD_TOGGLE_WIDGETS, "显示桌面小组件", widgets_enabled);
         append(CMD_OPEN_GALLERY, "添加桌面小组件...", false);
@@ -150,14 +166,28 @@ fn main() -> Result<()> {
 
     let mut cfg_store = ConfigStore::load_from(moonisle_data_dir())?;
     cfg_store.data.island.enabled = true;
+    if cfg_store.data.agent_cli.items.is_empty() {
+        let scanned = moonisle_win32::agent_cli::scan_agent_clis(&[]);
+        if cfg_store.data.agent_cli.default_id.is_empty() {
+            let pick = scanned
+                .iter()
+                .find(|i| i.id == "opencode" && i.detected)
+                .or_else(|| scanned.iter().find(|i| i.detected));
+            if let Some(p) = pick {
+                cfg_store.data.agent_cli.default_id = p.id.clone();
+            }
+        }
+        cfg_store.data.agent_cli.items = scanned;
+        let _ = cfg_store.save();
+    }
 
     let gpu = GpuDevice::new()?;
     let (mon_rect, _) = get_primary_monitor_rects();
     let screen_w = mon_rect.width().max(1280);
     let screen_h = mon_rect.height().max(720);
 
-    let mut island = DynamicIslandView::new(screen_w, screen_h)?;
-    let mut widgets = WidgetsView::new(screen_w, &cfg_store.data)?;
+    let mut island = DynamicIslandView::new(screen_w, screen_h, &cfg_store.data)?;
+    let mut widgets = WidgetsView::new(screen_w, screen_h, &cfg_store.data)?;
     let mut widget_gallery = WidgetGalleryView::new(screen_w, screen_h)?;
     let mut settings_view = SettingsView::new(screen_w, screen_h)?;
 
@@ -186,6 +216,8 @@ fn main() -> Result<()> {
     );
     let lan = lan_share::start(std::env::var("COMPUTERNAME").unwrap_or_else(|_| "MoonIsle".into()));
     island.lan_phone_url = lan.phone_url.clone();
+    let minimize_rx = start_minimize_watcher(island.win.hwnd().0 as isize, WM_APP_WAKE);
+    let mut minimize_flight = MinimizeFlightOverlay::new(screen_w, screen_h);
 
     let mut snap = AppSnapshot::default();
     let mut actions: Vec<AppAction> = Vec::with_capacity(16);
@@ -199,6 +231,9 @@ fn main() -> Result<()> {
     let mut keep_awake = false;
     let mut prev_mouse_down = false;
     let mut fullscreen_streak: u8 = 0;
+    let mut bt_low_alerted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut bt_baseline_ready = false;
+    let mut bt_connected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut running = true;
     let mut trimmed_after_boot = false;
     let mut last_periodic_trim = Instant::now();
@@ -220,6 +255,34 @@ fn main() -> Result<()> {
             break;
         }
 
+        while let Ok(ev) = minimize_rx.try_recv() {
+            match ev {
+                MinimizeEvent::Minimized(info) => {
+                    if cfg_store.data.island.minimize_to_island {
+                        let icon_key = if !info.exe_path.is_empty() {
+                            format!("minwin:icon:{}", info.exe_path.to_ascii_lowercase())
+                        } else {
+                            format!("minwin:hwnd:{}", info.hwnd)
+                        };
+                        if let Some(ref ic) = info.icon {
+                            gpu.get_or_upload_bgra(&icon_key, ic.width, ic.height, &ic.pixels);
+                        }
+                        let dst = island.pill_screen_center_logical();
+                        minimize_flight.spawn(&gpu, &info, dst, &icon_key, island.win.hwnd());
+                        island.push_minimized_window(MinimizedWindowEntry {
+                            hwnd: info.hwnd,
+                            title: info.title,
+                            app_name: info.app_name,
+                            icon_key,
+                        });
+                    }
+                }
+                MinimizeEvent::Restored(hwnd) => {
+                    island.remove_minimized_window(hwnd);
+                }
+            }
+        }
+
         while let Ok(ev) = hotkey_rx.try_recv() {
             match ev {
                 HotkeyEvent::ToggleLaunchpad => actions.push(AppAction::ToggleLaunchpad),
@@ -235,6 +298,8 @@ fn main() -> Result<()> {
                 WorkerEvent::Snapshot(new_snap) => {
                     let mut s = *new_snap;
                     s.media = snap.media.clone();
+                    s.bluetooth_devices = snap.bluetooth_devices.clone();
+                    s.weather = snap.weather.clone();
                     s.keep_awake = keep_awake;
                     if s.fullscreen_active {
                         fullscreen_streak = fullscreen_streak.saturating_add(1);
@@ -317,6 +382,57 @@ fn main() -> Result<()> {
                     }
                     island.dirty = true;
                 }
+                WorkerEvent::BluetoothUpdate(devices) => {
+                    if cfg_store.data.bluetooth.low_battery_alert {
+                        for d in &devices {
+                            if let Some(pct) = d.battery {
+                                if d.connected && pct <= 20 && d.charging != Some(true) {
+                                    if bt_low_alerted.insert(d.id.clone()) {
+                                        island.trigger_bt_low_osd(&d.name, pct);
+                                    }
+                                } else if pct > 25 || d.charging == Some(true) {
+                                    bt_low_alerted.remove(&d.id);
+                                }
+                            }
+                        }
+                    }
+                    let current_ids: std::collections::HashSet<String> = devices
+                        .iter()
+                        .filter(|d| d.connected)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    if !bt_baseline_ready {
+                        bt_baseline_ready = true;
+                        bt_connected_ids = current_ids;
+                    } else {
+                        if cfg_store.data.bluetooth.enabled {
+                            if let Some(dev) = pick_newly_connected_bt(&bt_connected_ids, &devices) {
+                                island.trigger_bt_connected_osd(dev);
+                            } else {
+                                island.refresh_bt_connected_osd(&devices);
+                            }
+                        }
+                        bt_connected_ids = current_ids;
+                    }
+                    snap.bluetooth_devices = devices;
+                    island.dirty = true;
+                }
+                WorkerEvent::WeatherUpdate(w) => {
+                    snap.weather = w;
+                    island.dirty = true;
+                    widgets.dirty = true;
+                }
+                WorkerEvent::InputStatusOsd {
+                    kind,
+                    active,
+                    label,
+                    badge,
+                } => {
+                    if cfg_store.data.osd.enabled && cfg_store.data.osd.input_status_enabled {
+                        island.trigger_input_osd(kind, active, &label, &badge);
+                    }
+                    island.dirty = true;
+                }
             }
         }
 
@@ -372,7 +488,10 @@ fn main() -> Result<()> {
         let mouse_down = is_any_mouse_button_down();
         if mouse_down
             && !prev_mouse_down
-            && (island.expanded || (island.launchpad_open && !island.launchpad_customizing))
+            && (island.expanded
+                || (island.launchpad_open
+                    && !island.launchpad_customizing
+                    && !island.launchpad_picker_open))
         {
             if !island.contains_screen_point(gx_phys, gy_phys) {
                 island.close_launchpad();
@@ -387,11 +506,22 @@ fn main() -> Result<()> {
         // Handle UI events (including system tray icon hosted on island HWND)
         if let Some(right) = island.handle_events(&mut actions) {
             if right {
+                let has_mdf = moonisle_win32::app_index::detect_mydockfinder().installed;
+                let default_agent_label = cfg_store
+                    .data
+                    .agent_cli
+                    .items
+                    .iter()
+                    .find(|i| i.id == cfg_store.data.agent_cli.default_id && i.detected)
+                    .or_else(|| cfg_store.data.agent_cli.items.iter().find(|i| i.enabled && i.detected))
+                    .map(|i| i.name.clone());
                 if let Some(cmd) = show_tray_menu(
                     island.win.hwnd(),
                     island.expanded,
                     &cfg_store.data.island.placement,
                     cfg_store.data.widgets.enabled,
+                    has_mdf,
+                    default_agent_label.as_deref(),
                 ) {
                     match cmd {
                         CMD_TOGGLE_ISLAND => {
@@ -401,11 +531,14 @@ fn main() -> Result<()> {
                         CMD_TOGGLE_LAUNCHPAD => {
                             island.toggle_launchpad();
                         }
+                        CMD_LAUNCH_AGENT_CLI => {
+                            actions.push(AppAction::AgentCliLaunchDefault);
+                        }
                         CMD_OPEN_SETTINGS => {
                             settings_view.open_panel();
                         }
                         CMD_PLACE_TOP => {
-                            cfg_store.data.island.placement = "top".into();
+                            cfg_store.data.island.placement = "split".into();
                             let _ = cfg_store.save();
                             bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                             island.dirty = true;
@@ -416,14 +549,19 @@ fn main() -> Result<()> {
                             bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                             island.dirty = true;
                         }
+                        CMD_PLACE_NOTCH => {
+                            cfg_store.data.island.placement = "notch".into();
+                            let _ = cfg_store.save();
+                            bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                            island.dirty = true;
+                        }
                         CMD_TOGGLE_WIDGETS => {
                             cfg_store.data.widgets.enabled = !cfg_store.data.widgets.enabled;
                             let _ = cfg_store.save();
                             widgets.dirty = true;
                         }
                         CMD_OPEN_GALLERY => {
-                            widget_gallery.open = true;
-                            widget_gallery.dirty = true;
+                            widget_gallery.open_gallery();
                         }
                         CMD_RESET_OFFSET => {
                             bg.send(WorkerCommand::ResetLyricOffset);
@@ -566,14 +704,20 @@ fn main() -> Result<()> {
                     island.dirty = true;
                 }
                 AppAction::OpenWidgetGallery => {
-                    widget_gallery.open = true;
-                    widget_gallery.dirty = true;
+                    widget_gallery.open_gallery();
+                }
+                AppAction::OpenWidgetInspector(id) => {
+                    if let Some(item) = cfg_store.data.widgets.items.iter().find(|w| w.id == id) {
+                        widget_gallery.open_inspector(item.clone());
+                    }
                 }
                 AppAction::WidgetAdd {
                     kind,
                     size,
                     title,
                     subtitle,
+                    glass_style,
+                    accent,
                 } => {
                     let id = format!(
                         "w-{}",
@@ -587,9 +731,41 @@ fn main() -> Result<()> {
                         title,
                         subtitle,
                         checked_mask: 0,
+                        glass_style,
+                        accent,
+                        ..Default::default()
                     });
                     let _ = cfg_store.save();
                     widgets.dirty = true;
+                }
+                AppAction::WidgetUpdate(updated) => {
+                    if let Some(slot) = cfg_store
+                        .data
+                        .widgets
+                        .items
+                        .iter_mut()
+                        .find(|w| w.id == updated.id)
+                    {
+                        *slot = updated;
+                        let _ = cfg_store.save();
+                        widgets.dirty = true;
+                    }
+                }
+                AppAction::WidgetSetGlobalGlassStyle(style) => {
+                    cfg_store.data.widgets.glass_style = style;
+                    let _ = cfg_store.save();
+                    widgets.dirty = true;
+                    settings_view.dirty = true;
+                    widget_gallery.dirty = true;
+                }
+                AppAction::WidgetResetLayout => {
+                    for w in &mut cfg_store.data.widgets.items {
+                        w.x = None;
+                        w.y = None;
+                    }
+                    let _ = cfg_store.save();
+                    widgets.dirty = true;
+                    settings_view.set_hint("已重置桌面小组件默认布局");
                 }
                 AppAction::WidgetRemove(id) => {
                     cfg_store.data.widgets.items.retain(|w| w.id != id);
@@ -672,6 +848,148 @@ fn main() -> Result<()> {
                     bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
                     settings_view.dirty = true;
                 }
+                AppAction::ToggleInputStatusOsd => {
+                    cfg_store.data.osd.input_status_enabled = !cfg_store.data.osd.input_status_enabled;
+                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    settings_view.dirty = true;
+                }
+                AppAction::ToggleBtResident => {
+                    cfg_store.data.bluetooth.resident_enabled = !cfg_store.data.bluetooth.resident_enabled;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::ToggleResidentHoverReveal => {
+                    cfg_store.data.island.resident_hover_reveal =
+                        !cfg_store.data.island.resident_hover_reveal;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::CycleBtMaxResident => {
+                    cfg_store.data.bluetooth.max_resident = match cfg_store.data.bluetooth.max_resident {
+                        1 => 2,
+                        2 => 3,
+                        _ => 1,
+                    };
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::BtTogglePin(id) => {
+                    let pins = &mut cfg_store.data.bluetooth.pinned_ids;
+                    if let Some(pos) = pins.iter().position(|p| p == &id) {
+                        pins.remove(pos);
+                    } else {
+                        pins.push(id);
+                    }
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::ToggleWeatherResident => {
+                    cfg_store.data.weather.resident_enabled = !cfg_store.data.weather.resident_enabled;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::SetWeatherCity(city) => {
+                    cfg_store.data.weather.city = city.clone();
+                    let _ = cfg_store.save();
+                    bg.send(WorkerCommand::UpdateConfig(Box::new(cfg_store.data.clone())));
+                    bg.send(WorkerCommand::RefreshWeather(city));
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::RefreshWeather => {
+                    bg.send(WorkerCommand::RefreshWeather(cfg_store.data.weather.city.clone()));
+                    settings_view.set_hint("正在刷新天气…");
+                }
+                AppAction::AgentCliScan => {
+                    let scanned = moonisle_win32::agent_cli::scan_agent_clis(&cfg_store.data.agent_cli.items);
+                    let found_count = scanned.iter().filter(|i| i.detected).count();
+                    if cfg_store.data.agent_cli.default_id.is_empty()
+                        || !scanned.iter().any(|i| i.id == cfg_store.data.agent_cli.default_id && i.detected)
+                    {
+                        if let Some(p) = scanned
+                            .iter()
+                            .find(|i| i.id == "opencode" && i.detected)
+                            .or_else(|| scanned.iter().find(|i| i.detected))
+                        {
+                            cfg_store.data.agent_cli.default_id = p.id.clone();
+                        }
+                    }
+                    cfg_store.data.agent_cli.items = scanned;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.set_hint(format!("扫描完成：检测到 {found_count} 个 Agent CLI"));
+                }
+                AppAction::AgentCliLaunch(id) => {
+                    if let Some(item) = cfg_store.data.agent_cli.items.iter().find(|i| i.id == id).cloned() {
+                        match moonisle_win32::agent_cli::launch_agent_cli(&item, &cfg_store.data.agent_cli) {
+                            Ok(()) => {
+                                island.expanded = false;
+                                island.dirty = true;
+                                settings_view.set_hint(format!("已启动 {}", item.name));
+                            }
+                            Err(e) => settings_view.set_hint(e.to_string()),
+                        }
+                    }
+                }
+                AppAction::AgentCliLaunchDefault => {
+                    let target = cfg_store
+                        .data
+                        .agent_cli
+                        .items
+                        .iter()
+                        .find(|i| i.id == cfg_store.data.agent_cli.default_id && i.detected)
+                        .or_else(|| cfg_store.data.agent_cli.items.iter().find(|i| i.enabled && i.detected))
+                        .cloned();
+                    if let Some(item) = target {
+                        match moonisle_win32::agent_cli::launch_agent_cli(&item, &cfg_store.data.agent_cli) {
+                            Ok(()) => {
+                                island.expanded = false;
+                                island.dirty = true;
+                                settings_view.set_hint(format!("已启动 {}", item.name));
+                            }
+                            Err(e) => settings_view.set_hint(e.to_string()),
+                        }
+                    } else {
+                        settings_view.set_hint("未检测到可用 CLI，请先扫描本机");
+                    }
+                }
+                AppAction::AgentCliSetDefault(id) => {
+                    cfg_store.data.agent_cli.default_id = id;
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.dirty = true;
+                }
+                AppAction::AgentCliToggleEnabled(id) => {
+                    if let Some(item) = cfg_store.data.agent_cli.items.iter_mut().find(|i| i.id == id) {
+                        item.enabled = !item.enabled;
+                        let _ = cfg_store.save();
+                        island.dirty = true;
+                        settings_view.dirty = true;
+                    }
+                }
+                AppAction::AgentCliSetTerminal(term) => {
+                    cfg_store.data.agent_cli.terminal = term;
+                    let _ = cfg_store.save();
+                    settings_view.dirty = true;
+                }
+                AppAction::AgentCliPickWorkdir => {
+                    if let Some(dir) = moonisle_win32::agent_cli::pick_folder_dialog("选择 Agent CLI 默认工作目录") {
+                        cfg_store.data.agent_cli.default_workdir = dir.clone();
+                        let _ = cfg_store.save();
+                        settings_view.set_hint(format!("默认工作目录：{dir}"));
+                        island.dirty = true;
+                    }
+                }
+                AppAction::AgentCliOpenConfig => {
+                    let cfg_file = moonisle_data_dir().join("config.json");
+                    let _ = shell_open(&cfg_file.to_string_lossy(), "");
+                }
                 AppAction::ToggleSuppressNativeOsd => {
                     cfg_store.data.osd.replace_native = !cfg_store.data.osd.replace_native;
                     suppress_win10_native_osd(cfg_store.data.osd.replace_native);
@@ -694,6 +1012,7 @@ fn main() -> Result<()> {
                         cfg_store.data.osd.mydockfinder_prev_mediatype = Some(prev);
                     }
                     let _ = cfg_store.save();
+                    settings_view.refresh_env();
                     settings_view.set_hint(if disable {
                         "已写入 MyDockFinder mediatype=0，点「重启 MyDockFinder」即可立即生效"
                     } else {
@@ -702,11 +1021,41 @@ fn main() -> Result<()> {
                 }
                 AppAction::RestartMyDockFinder => {
                     let ok = restart_mydockfinder();
+                    settings_view.refresh_env();
                     settings_view.set_hint(if ok {
                         "已重启 MyDockFinder，新配置已生效"
                     } else {
                         "未找到 MyDockFinder 可执行程序"
                     });
+                }
+                AppAction::RestoreMinimizedWindow(hwnd) => {
+                    focus_window(hwnd);
+                    island.remove_minimized_window(hwnd);
+                    island.expanded = false;
+                    island.dirty = true;
+                }
+                AppAction::CloseMinimizedWindow(hwnd) => {
+                    close_window(hwnd);
+                    island.remove_minimized_window(hwnd);
+                }
+                AppAction::RestoreAllMinimizedWindows => {
+                    let all: Vec<isize> = island.minimized_windows.iter().map(|w| w.hwnd).collect();
+                    for hwnd in all {
+                        focus_window(hwnd);
+                    }
+                    island.minimized_windows.clear();
+                    island.expanded = false;
+                    island.dirty = true;
+                }
+                AppAction::ToggleMinimizeToIsland => {
+                    cfg_store.data.island.minimize_to_island =
+                        !cfg_store.data.island.minimize_to_island;
+                    let _ = cfg_store.save();
+                    if !cfg_store.data.island.minimize_to_island {
+                        island.minimized_windows.clear();
+                        island.dirty = true;
+                    }
+                    settings_view.dirty = true;
                 }
                 AppAction::ToggleIslandShadow => {
                     cfg_store.data.island.show_shadow = !cfg_store.data.island.show_shadow;
@@ -822,8 +1171,36 @@ fn main() -> Result<()> {
                     cfg_store.data.launchpad.custom_order.clear();
                     cfg_store.data.launchpad.sync_mydockfinder = true;
                     let _ = cfg_store.save();
-                    island.reload_launchpad_apps();
+                    island.reload_launchpad_apps_with_cfg(&cfg_store.data);
                     settings_view.set_hint("已同步 MyDockFinder 启动台排序");
+                }
+                AppAction::LaunchpadSetSourceMode(mode) => {
+                    cfg_store.data.launchpad.source_mode = mode;
+                    let _ = cfg_store.save();
+                    island.reload_launchpad_apps_with_cfg(&cfg_store.data);
+                    settings_view.dirty = true;
+                }
+                AppAction::LaunchpadToggleSyncMdf => {
+                    cfg_store.data.launchpad.sync_mydockfinder =
+                        !cfg_store.data.launchpad.sync_mydockfinder;
+                    let _ = cfg_store.save();
+                    island.reload_launchpad_apps_with_cfg(&cfg_store.data);
+                    settings_view.set_hint(if cfg_store.data.launchpad.sync_mydockfinder {
+                        "已开启：启动台同步 MyDockFinder 应用与排序"
+                    } else {
+                        "已切换：启动台使用月屿独立应用来源"
+                    });
+                }
+                AppAction::LaunchpadResetOrder => {
+                    cfg_store.data.launchpad.custom_order.clear();
+                    let _ = cfg_store.save();
+                    island.dirty = true;
+                    settings_view.set_hint("已恢复启动台默认排序");
+                }
+                AppAction::LaunchpadAddCatalogApp { name, path } => {
+                    if moonisle_win32::app_index::add_catalog_entry(&name, &path) {
+                        island.reload_launchpad_apps_with_cfg(&cfg_store.data);
+                    }
                 }
                 AppAction::SaveConfig => {
                     let _ = cfg_store.save();
@@ -846,7 +1223,11 @@ fn main() -> Result<()> {
             }
         }
 
-        let any_animating = island.tick(dt, &cfg_store.data, &snap);
+        let (flight_animating, arrivals) = minimize_flight.tick(dt);
+        for arrival in arrivals {
+            island.trigger_minimize_hud(&arrival.app_name, &arrival.icon_key);
+        }
+        let any_animating = island.tick(dt, &cfg_store.data, &snap) || flight_animating;
 
         let dark_effective = match cfg_store.data.theme.as_str() {
             "dark" => true,
@@ -856,6 +1237,9 @@ fn main() -> Result<()> {
         let theme = Theme::for_mode(dark_effective);
 
         let mut rendered_any = false;
+        if minimize_flight.render(&gpu) {
+            rendered_any = true;
+        }
         if island.dirty {
             island.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
@@ -865,7 +1249,7 @@ fn main() -> Result<()> {
             rendered_any = true;
         }
         if widget_gallery.dirty {
-            widget_gallery.render(&gpu, &snap, &theme);
+            widget_gallery.render(&gpu, &cfg_store.data, &snap, &theme);
             rendered_any = true;
         }
         if settings_view.dirty {
@@ -900,6 +1284,68 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn pick_newly_connected_bt<'a>(
+    prev: &std::collections::HashSet<String>,
+    devices: &'a [moonisle_core::state::BluetoothDeviceInfo],
+) -> Option<&'a moonisle_core::state::BluetoothDeviceInfo> {
+    let mut first: Option<&moonisle_core::state::BluetoothDeviceInfo> = None;
+    for d in devices {
+        if d.connected && !prev.contains(&d.id) {
+            if d.battery.is_some() {
+                return Some(d);
+            }
+            if first.is_none() {
+                first = Some(d);
+            }
+        }
+    }
+    first
+}
+
 unsafe fn TranslateMessage_safe(msg: &MSG) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::TranslateMessage(msg).as_bool() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use moonisle_core::state::{BluetoothDeviceInfo, BtDeviceKind};
+
+    fn dev(id: &str, name: &str, connected: bool, battery: Option<u8>) -> BluetoothDeviceInfo {
+        BluetoothDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            kind: BtDeviceKind::Earbuds,
+            battery,
+            charging: None,
+            connected,
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn pick_newly_connected_bt_prefers_battery_and_handles_reconnect() {
+        let mut prev = std::collections::HashSet::new();
+        prev.insert("a".into());
+
+        // Already connected device does not trigger.
+        let list_same = vec![dev("a", "Mouse", true, Some(80))];
+        assert!(pick_newly_connected_bt(&prev, &list_same).is_none());
+
+        // Prefers newly connected device that already reports battery.
+        let list_new = vec![
+            dev("a", "Mouse", true, Some(80)),
+            dev("b", "Speaker", true, None),
+            dev("c", "AirPods", true, Some(65)),
+        ];
+        assert_eq!(pick_newly_connected_bt(&prev, &list_new).map(|d| d.id.as_str()), Some("c"));
+
+        // Falls back to first newly connected device without battery.
+        let list_nobat = vec![dev("b", "Speaker", true, None)];
+        assert_eq!(pick_newly_connected_bt(&prev, &list_nobat).map(|d| d.id.as_str()), Some("b"));
+
+        // Disconnect removes it from prev; reconnecting triggers again.
+        let empty_prev = std::collections::HashSet::new();
+        assert_eq!(pick_newly_connected_bt(&empty_prev, &list_same).map(|d| d.id.as_str()), Some("a"));
+    }
 }

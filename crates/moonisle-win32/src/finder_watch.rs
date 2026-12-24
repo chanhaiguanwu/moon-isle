@@ -70,11 +70,27 @@ fn finder_dir_of(hwnd: HWND) -> Option<PathBuf> {
             return None;
         }
         let exe = String::from_utf16_lossy(&path[..len as usize]);
-        if exe.to_ascii_lowercase().contains("mydockfinder") {
-            PathBuf::from(exe).parent().map(|p| p.to_path_buf())
-        } else {
-            None
+        let exe_path = PathBuf::from(&exe);
+        let exe_lower = exe.to_ascii_lowercase();
+        let parent = exe_path.parent().map(|p| p.to_path_buf());
+        if exe_lower.contains("mydockfinder") {
+            return parent;
         }
+        if let Some(ref dir) = parent {
+            let fname = exe_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(fname.as_str(), "dock_64.exe" | "mydock.exe")
+                && (dir.join("config.ini").exists()
+                    || dir.join("padconfig.xml").exists()
+                    || dir.join("launchpad").is_dir())
+            {
+                return parent;
+            }
+        }
+        None
     }
 }
 

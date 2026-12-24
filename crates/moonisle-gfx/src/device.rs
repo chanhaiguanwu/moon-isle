@@ -295,6 +295,39 @@ impl GpuDevice {
         }
     }
 
+    /// Uploads a transient premultiplied BGRA32 bitmap on the shared device without caching it,
+    /// so short-lived animation snapshots free VRAM automatically when dropped.
+    pub fn create_transient_bgra_bitmap(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Option<ID2D1Bitmap1> {
+        let pitch = width.checked_mul(4)?;
+        let needed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))?;
+        if width == 0 || height == 0 || pixels.len() < needed {
+            return None;
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let sz = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height };
+        unsafe {
+            self.shared_upload_ctx
+                .CreateBitmap(sz, Some(pixels.as_ptr() as *const _), pitch, &props)
+                .ok()
+        }
+    }
+
     pub fn get_cached_bitmap(&self, key: &str) -> Option<ID2D1Bitmap1> {
         self.icon_bitmaps.lock().get(key).cloned()
     }

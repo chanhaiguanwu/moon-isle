@@ -4,3 +4,9 @@
 *.bak
 .DS_Store
 Thumbs.db
+.env
+.env.*
+*.key
+*.pem
+*.log
+config.local.json

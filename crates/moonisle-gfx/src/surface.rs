@@ -26,6 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow,
@@ -59,6 +60,7 @@ pub enum WindowEvent {
     PointerUp { x: f32, y: f32, button: MouseButton },
     DoubleClick { x: f32, y: f32 },
     Wheel { x: f32, y: f32, delta: i16 },
+    HWheel { x: f32, y: f32, delta: i16 },
     KeyDown { vk: u16 },
     Char { ch: char },
     DroppedFiles(Vec<String>),
@@ -243,6 +245,20 @@ unsafe extern "system" fn wnd_proc(
                     };
                     let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
                     push(WindowEvent::Wheel {
+                        x: pt.x as f32 / scale,
+                        y: pt.y as f32 / scale,
+                        delta,
+                    });
+                    return LRESULT(0);
+                }
+                WM_MOUSEHWHEEL => {
+                    let delta = high_word_i16(wparam.0 as isize);
+                    let mut pt = POINT {
+                        x: low_word_i16(lparam.0) as i32,
+                        y: high_word_i16(lparam.0) as i32,
+                    };
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    push(WindowEvent::HWheel {
                         x: pt.x as f32 / scale,
                         y: pt.y as f32 / scale,
                         delta,
@@ -611,6 +627,31 @@ impl ComposedWindow {
             );
             let _ = BringWindowToTop(self.hwnd);
             let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+
+    pub fn show_below(&mut self, anchor_hwnd: HWND) {
+        self.visible = true;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(anchor_hwnd),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide_keep_swapchain(&mut self) {
+        if self.visible {
+            self.visible = false;
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 

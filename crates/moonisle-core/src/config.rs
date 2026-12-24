@@ -21,6 +21,9 @@ pub struct MacDeskConfig {
     pub osd: OsdConfig,
     pub notifications: NotificationsConfig,
     pub ai_quota: AiQuotaConfig,
+    pub bluetooth: BluetoothConfig,
+    pub weather: WeatherConfig,
+    pub agent_cli: AgentCliConfig,
     pub island: IslandConfig,
     pub window_snap: WindowSnapConfig,
     pub night_shift: NightShiftConfig,
@@ -52,6 +55,9 @@ impl Default for MacDeskConfig {
             osd: OsdConfig::default(),
             notifications: NotificationsConfig::default(),
             ai_quota: AiQuotaConfig::default(),
+            bluetooth: BluetoothConfig::default(),
+            weather: WeatherConfig::default(),
+            agent_cli: AgentCliConfig::default(),
             island: IslandConfig::default(),
             window_snap: WindowSnapConfig::default(),
             night_shift: NightShiftConfig::default(),
@@ -243,6 +249,10 @@ fn default_lp_icon_size() -> f32 {
     50.0
 }
 
+fn default_lp_source_mode() -> String {
+    "desktop".into()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -268,6 +278,8 @@ pub struct LaunchpadConfig {
     pub hidden: Vec<String>,
     #[serde(default = "default_true")]
     pub sync_mydockfinder: bool,
+    #[serde(default = "default_lp_source_mode")]
+    pub source_mode: String, // desktop | all | custom
 }
 
 impl Default for LaunchpadConfig {
@@ -284,6 +296,7 @@ impl Default for LaunchpadConfig {
             custom_order: Vec::new(),
             hidden: Vec::new(),
             sync_mydockfinder: true,
+            source_mode: default_lp_source_mode(),
         }
     }
 }
@@ -340,6 +353,8 @@ pub struct OsdConfig {
     pub mydockfinder_prev_mediatype: Option<String>,
     pub volume_step: u8,
     pub sound_feedback: bool,
+    #[serde(default = "default_true")]
+    pub input_status_enabled: bool,
 }
 
 impl Default for OsdConfig {
@@ -351,6 +366,99 @@ impl Default for OsdConfig {
             mydockfinder_prev_mediatype: None,
             volume_step: 2,
             sound_feedback: false,
+            input_status_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BluetoothConfig {
+    pub enabled: bool,
+    pub resident_enabled: bool,
+    pub max_resident: u8,
+    pub pinned_ids: Vec<String>,
+    pub low_battery_alert: bool,
+}
+
+impl Default for BluetoothConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resident_enabled: true,
+            max_resident: 2,
+            pinned_ids: Vec::new(),
+            low_battery_alert: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WeatherConfig {
+    pub enabled: bool,
+    pub resident_enabled: bool,
+    pub city: String,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            resident_enabled: true,
+            city: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentCliItem {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: String,
+    pub workdir: String,
+    pub enabled: bool,
+    pub detected: bool,
+    pub accent: String,
+}
+
+impl Default for AgentCliItem {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            command: String::new(),
+            args: String::new(),
+            workdir: String::new(),
+            enabled: true,
+            detected: false,
+            accent: "#30D158".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentCliConfig {
+    pub enabled: bool,
+    pub terminal: String, // auto | wt | pwsh | cmd
+    pub default_workdir: String,
+    pub default_id: String,
+    pub keep_open: bool,
+    pub items: Vec<AgentCliItem>,
+}
+
+impl Default for AgentCliConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            terminal: "auto".into(),
+            default_workdir: String::new(),
+            default_id: String::new(),
+            keep_open: false,
+            items: Vec::new(),
         }
     }
 }
@@ -452,6 +560,9 @@ impl Default for IslandModuleToggle {
 pub struct IslandModulesConfig {
     pub media: IslandModuleToggle,
     pub timer: IslandModuleToggle,
+    pub weather: IslandModuleToggle,
+    pub bluetooth: IslandModuleToggle,
+    pub agent: IslandModuleToggle,
     pub notif: IslandModuleToggle,
     pub shelf: IslandModuleToggle,
     pub note: IslandModuleToggle,
@@ -469,6 +580,18 @@ impl Default for IslandModulesConfig {
             timer: IslandModuleToggle {
                 enabled: true,
                 display: "compact".into(),
+            },
+            weather: IslandModuleToggle {
+                enabled: true,
+                display: "compact".into(),
+            },
+            bluetooth: IslandModuleToggle {
+                enabled: true,
+                display: "compact".into(),
+            },
+            agent: IslandModuleToggle {
+                enabled: true,
+                display: "expanded".into(),
             },
             notif: IslandModuleToggle {
                 enabled: true,
@@ -545,8 +668,12 @@ pub struct IslandConfig {
     pub takeover_osd: bool,
     #[serde(default)]
     pub show_shadow: bool,
+    #[serde(default = "default_true")]
+    pub minimize_to_island: bool,
     pub collapse_when_all_off: bool,
     pub notif_badge: bool,
+    #[serde(default = "default_true")]
+    pub resident_hover_reveal: bool,
     pub note: String,
     pub order: Vec<String>,
     pub modules: IslandModulesConfig,
@@ -562,12 +689,17 @@ impl Default for IslandConfig {
             media_compact_width_percent: 10.0,
             takeover_osd: true,
             show_shadow: false,
+            minimize_to_island: true,
             collapse_when_all_off: true,
             notif_badge: true,
+            resident_hover_reveal: true,
             note: String::new(),
             order: vec![
                 "media".into(),
                 "timer".into(),
+                "weather".into(),
+                "bt".into(),
+                "agent".into(),
                 "notif".into(),
                 "shelf".into(),
                 "note".into(),
@@ -645,15 +777,35 @@ impl Default for LiveWallpaperConfig {
     }
 }
 
+fn default_widget_glass_style() -> String {
+    "clear".into()
+}
+
+fn default_widget_opacity() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WidgetItemConfig {
     pub id: String,
-    pub kind: String,     // clock | calendar | stats | media | ai_quota | countdown | todo | note | weather
-    pub size: String,     // small (1x1) | wide (2x1)
+    pub kind: String,     // clock | analog_clock | calendar | stats | media | ai_quota | countdown | todo | note | weather
+    pub size: String,     // small (1x1) | wide (2x1) | large (2x2)
     pub title: String,    // custom title (e.g. countdown name / note title / city)
     pub subtitle: String, // custom date YYYY-MM-DD / note text / todo items joined by '\n'
     pub checked_mask: u32,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub glass_style: Option<String>, // clear | tinted | frosted (None = inherit global)
+    #[serde(default)]
+    pub opacity: Option<f32>,        // 0.5..=1.2 (None = inherit global)
+    #[serde(default)]
+    pub accent: Option<String>,      // blue | purple | orange | green | pink | mono
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Default for WidgetItemConfig {
@@ -665,6 +817,12 @@ impl Default for WidgetItemConfig {
             title: String::new(),
             subtitle: String::new(),
             checked_mask: 0,
+            x: None,
+            y: None,
+            glass_style: None,
+            opacity: None,
+            accent: None,
+            locked: false,
         }
     }
 }
@@ -676,40 +834,35 @@ pub fn default_widget_items() -> Vec<WidgetItemConfig> {
             kind: "clock".into(),
             size: "small".into(),
             title: "时钟".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-calendar".into(),
             kind: "calendar".into(),
             size: "small".into(),
             title: "农历日历".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-stats".into(),
             kind: "stats".into(),
             size: "wide".into(),
             title: "系统性能".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-media".into(),
             kind: "media".into(),
             size: "wide".into(),
             title: "正在播放".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
         WidgetItemConfig {
             id: "w-ai".into(),
             kind: "ai_quota".into(),
             size: "wide".into(),
             title: "AI 额度监控".into(),
-            subtitle: String::new(),
-            checked_mask: 0,
+            ..Default::default()
         },
     ]
 }
@@ -729,6 +882,12 @@ pub struct WidgetsConfig {
     pub weather_city: String,
     pub x: Option<i32>,
     pub y: Option<i32>,
+    #[serde(default = "default_widget_glass_style")]
+    pub glass_style: String, // clear | tinted | frosted
+    #[serde(default = "default_widget_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_true")]
+    pub snap_to_grid: bool,
 }
 
 impl Default for WidgetsConfig {
@@ -746,6 +905,9 @@ impl Default for WidgetsConfig {
             weather_city: "北京".into(),
             x: None,
             y: None,
+            glass_style: default_widget_glass_style(),
+            opacity: default_widget_opacity(),
+            snap_to_grid: true,
         }
     }
 }
@@ -852,6 +1014,16 @@ impl ConfigStore {
         // Migrate empty widget items list from older configs
         if data.widgets.items.is_empty() && data.widgets.enabled {
             data.widgets.items = default_widget_items();
+        }
+        // Migrate island tab order so existing configs gain weather / bt / agent tabs
+        for required in ["weather", "bt", "agent"] {
+            if !data.island.order.iter().any(|id| id == required) {
+                if let Some(pos) = data.island.order.iter().position(|id| id == "notif") {
+                    data.island.order.insert(pos, required.into());
+                } else {
+                    data.island.order.push(required.into());
+                }
+            }
         }
 
         // Normalize dock hideMode / autoHide coherence

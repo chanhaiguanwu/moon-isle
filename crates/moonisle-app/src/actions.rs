@@ -16,6 +16,10 @@ pub enum AppAction {
     IslandLanSend { path: String, addr: std::net::SocketAddr },
     IslandOpenFolder(String),
     IslandLanDismiss,
+    RestoreMinimizedWindow(isize),
+    CloseMinimizedWindow(isize),
+    RestoreAllMinimizedWindows,
+    ToggleMinimizeToIsland,
 
     // Media & Audio
     MediaControl(&'static str),
@@ -31,12 +35,16 @@ pub enum AppAction {
 
     // Desktop Widgets
     OpenWidgetGallery,
+    OpenWidgetInspector(String),
     WidgetAdd {
         kind: String,
         size: String,
         title: String,
         subtitle: String,
+        glass_style: Option<String>,
+        accent: Option<String>,
     },
+    WidgetUpdate(moonisle_core::config::WidgetItemConfig),
     WidgetRemove(String),
     WidgetMove {
         id: String,
@@ -47,10 +55,13 @@ pub enum AppAction {
         id: String,
         bit: u32,
     },
+    WidgetSetGlobalGlassStyle(String),
+    WidgetResetLayout,
 
     // Settings / Preferences
     OpenSettings,
     ToggleOsdEnabled,
+    ToggleInputStatusOsd,
     ToggleSuppressNativeOsd,
     ToggleSuppressMdfOsd,
     RestartMyDockFinder,
@@ -58,6 +69,25 @@ pub enum AppAction {
     SetIslandPlacement(String),
     SetThemeMode(String),
     ToggleWidgetsEnabled,
+
+    // Bluetooth & Weather
+    ToggleBtResident,
+    ToggleResidentHoverReveal,
+    CycleBtMaxResident,
+    BtTogglePin(String),
+    ToggleWeatherResident,
+    SetWeatherCity(String),
+    RefreshWeather,
+
+    // Agent CLI / TUI
+    AgentCliScan,
+    AgentCliLaunch(String),
+    AgentCliLaunchDefault,
+    AgentCliSetDefault(String),
+    AgentCliToggleEnabled(String),
+    AgentCliSetTerminal(String),
+    AgentCliPickWorkdir,
+    AgentCliOpenConfig,
 
     // Quick toggles
     ToggleDarkMode,
@@ -77,6 +107,10 @@ pub enum AppAction {
     LaunchpadHideOrRemove(String),
     LaunchpadRestoreHidden,
     LaunchpadSyncDockOrder,
+    LaunchpadSetSourceMode(String),
+    LaunchpadToggleSyncMdf,
+    LaunchpadResetOrder,
+    LaunchpadAddCatalogApp { name: String, path: String },
     ToggleStageWall,
     StartColorPicker,
     PowerAction(&'static str),

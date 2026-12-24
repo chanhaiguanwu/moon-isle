@@ -1,19 +1,20 @@
 use crossbeam_channel::{unbounded, Sender};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_F1, VK_LEFT, VK_LWIN, VK_MENU, VK_OEM_3,
-    VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE,
-    VK_VOLUME_UP,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DOWN, VK_F1, VK_LEFT, VK_LWIN,
+    VK_MENU, VK_NUMLOCK, VK_OEM_3, VK_RETURN, VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP,
+    VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    GUITHREADINFO, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 const LLKHF_INJECTED: u32 = 0x10;
@@ -55,6 +56,86 @@ struct HookState {
 static HOOK_TX: OnceLock<Mutex<Option<Sender<HotkeyEvent>>>> = OnceLock::new();
 static MASK_TX: OnceLock<Mutex<Option<Sender<MaskCmd>>>> = OnceLock::new();
 static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
+static SWITCH_KEYS: OnceLock<Mutex<SwitchKeys>> = OnceLock::new();
+static INPUT_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+pub struct SwitchKeys {
+    held: u8,
+    used: bool,
+    context: (usize, usize),
+    pending: Option<((usize, usize), Instant)>,
+}
+
+impl SwitchKeys {
+    pub fn key(&mut self, vk: u32, down: bool, context: (usize, usize), now: Instant) {
+        let bit = match vk {
+            0x10 | 0xA0 | 0xA1 => 1,
+            0x11 | 0xA2 | 0xA3 => 2,
+            0x12 | 0xA4 | 0xA5 => 4,
+            0x5B | 0x5C => 8,
+            _ => 0,
+        };
+        if bit == 0 {
+            if down {
+                self.pending = if vk == 0x20 && self.held == 8 {
+                    Some((context, now))
+                } else {
+                    None
+                };
+                self.used = true;
+            }
+            return;
+        }
+        if down && self.held == 0 {
+            self.used = false;
+            self.context = context;
+        }
+        if self.context != context {
+            self.used = true;
+            self.pending = None;
+        }
+        let before = self.held;
+        if down {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+        let chord = if down { self.held } else { before };
+        if !self.used && (chord & 1) != 0 && (chord & 8) == 0 {
+            self.pending = Some((context, now));
+        }
+    }
+
+    pub fn allows(&mut self, context: (usize, usize), now: Instant) -> bool {
+        if self.pending.is_some_and(|(target, at)| {
+            target != context || now.saturating_duration_since(at) > std::time::Duration::from_millis(500)
+        }) {
+            self.pending = None;
+        }
+        self.pending.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.used = true;
+    }
+}
+
+pub fn input_event_gen() -> u64 {
+    INPUT_GEN.load(Ordering::Relaxed)
+}
+
+pub fn allows_ime_switch(context: (usize, usize)) -> bool {
+    let lock = SWITCH_KEYS.get_or_init(|| Mutex::new(SwitchKeys::default()));
+    lock.lock().allows(context, Instant::now())
+}
+
+pub fn consume_ime_switch() {
+    if let Some(lock) = SWITCH_KEYS.get() {
+        lock.lock().clear();
+    }
+}
 
 static INTERCEPT_VOL: AtomicBool = AtomicBool::new(true);
 static INTERCEPT_WIN_TAP: AtomicBool = AtomicBool::new(false);
@@ -119,6 +200,29 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
             let msg = wparam.0 as u32;
             let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
+            // Observe CapsLock / NumLock / IME switch keys passively (never swallow!).
+            {
+                let fg = GetForegroundWindow();
+                let tid = GetWindowThreadProcessId(fg, None);
+                let mut gui = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                let focus = if GetGUIThreadInfo(tid, &mut gui).is_ok() && !gui.hwndFocus.0.is_null() {
+                    gui.hwndFocus
+                } else {
+                    fg
+                };
+                let sk = SWITCH_KEYS.get_or_init(|| Mutex::new(SwitchKeys::default()));
+                let mut guard = sk.lock();
+                guard.key(kb.vkCode, is_down, (fg.0 as usize, focus.0 as usize), Instant::now());
+                let wake = vk == VK_CAPITAL.0 || vk == VK_NUMLOCK.0 || guard.pending.is_some();
+                drop(guard);
+                if wake {
+                    INPUT_GEN.fetch_add(1, Ordering::Relaxed);
+                }
+            }
             let alt = key_down(VK_MENU.0 as i32);
             let ctrl = key_down(VK_CONTROL.0 as i32);
             let shift = key_down(VK_SHIFT.0 as i32);
